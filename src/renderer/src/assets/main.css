@@ -141,10 +141,16 @@ button, input {
   margin-bottom: 24px;
 }
 
-.view-title:focus-visible {
+.view-title:focus-visible,
+.view-heading:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 4px;
   border-radius: 4px;
+}
+
+.view-title:focus:not(:focus-visible),
+.view-heading:focus:not(:focus-visible) {
+  outline: none;
 }
 
 /* Action Rows (Home) */
@@ -401,7 +407,7 @@ button, input {
 
 /* Data Views & Fluid Content */
 .fluid-content {
-  max-width: 900px;
+  max-width: 1040px;
   width: 100%;
   min-width: 0;
 }

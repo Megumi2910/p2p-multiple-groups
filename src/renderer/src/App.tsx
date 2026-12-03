@@ -199,6 +199,13 @@ export default function App(): React.ReactElement {
 
   const isNetworkConnected = peer.state.groups.some((g) => g.network.status === 'connected')
 
+  const groupsBadgeLabel =
+    peer.state.groups.length === 0
+      ? 'Offline'
+      : peer.state.groups.length === 1
+        ? '1 Group'
+        : `${peer.state.groups.length} Groups`
+
   const activeTransfersCount = peer.state.transfers.filter(
     (t) => t.state === 'transferring' || t.state === 'connecting' || t.state === 'verifying'
   ).length
@@ -249,7 +256,7 @@ export default function App(): React.ReactElement {
         >
           <span>Network</span>
           <span className={`badge ${isNetworkConnected ? 'badge-connected' : 'badge-connecting'}`} style={{ marginLeft: 'auto' }}>
-            {peer.state.groups.length > 0 ? `${peer.state.groups.length} Groups` : 'Offline'}
+            {groupsBadgeLabel}
           </span>
         </button>
         <button
@@ -305,7 +312,7 @@ export default function App(): React.ReactElement {
               >
                 <span className="action-row-label">Network & Groups</span>
                 <span className={`badge ${isNetworkConnected ? 'badge-connected' : 'badge-connecting'}`}>
-                  {peer.state.groups.length > 0 ? `${peer.state.groups.length} Groups` : 'Offline'}
+                  {groupsBadgeLabel}
                 </span>
               </button>
 

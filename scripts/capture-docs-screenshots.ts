@@ -1,16 +1,15 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { mkdtemp, rm, writeFile, mkdir } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:net'
-import { randomUUID, createHash } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import electron from 'electron'
 import WebSocket from 'ws'
 import { createMultiGroupPeerStore } from '../src/main/p2p/peer-store.ts'
 import { createSignalingServer } from '../services/signaling/server.ts'
 import { createPeerEngine, type PeerEngine } from '../src/main/p2p/engine.ts'
-import { makeGroupKey } from '../src/shared/p2p.ts'
+import { makeGroupKey, type MultiGroupP2pState } from '../src/shared/p2p.ts'
 
 const electronPath = (electron as unknown as string) || 'electron'
 
@@ -96,7 +95,8 @@ async function connectToCdp(webSocketDebuggerUrl: string): Promise<CdpClient> {
 async function captureView(
   cdp: CdpClient,
   navName: string,
-  outPath: string
+  outPath: string,
+  extraDelayMs = 400
 ): Promise<void> {
   console.log(`[Docs Screenshot] Navigating to ${navName}...`)
   await cdp.evaluate(`new Promise(resolve => {
@@ -104,11 +104,18 @@ async function captureView(
     if (btn) {
       btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     }
-    setTimeout(resolve, 500);
+    setTimeout(resolve, 450);
   })`)
 
-  // Wait extra time for React render and CSS transition stabilization
-  await delay(400)
+  await delay(extraDelayMs)
+
+  // Clear focus so heading/nav focus rings do not appear in documentation screenshots
+  await cdp.evaluate(`
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+  `)
+  await delay(100)
 
   console.log(`[Docs Screenshot] Capturing ${navName} -> ${outPath}`)
   const res = (await cdp.send('Page.captureScreenshot', {
@@ -120,28 +127,48 @@ async function captureView(
   console.log(`[Docs Screenshot] Wrote ${outPath} (${buffer.length} bytes)`)
 }
 
+async function waitForAppState(
+  cdp: CdpClient,
+  predicate: (st: MultiGroupP2pState) => boolean,
+  timeoutMs = 10000
+): Promise<MultiGroupP2pState> {
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    const st = await cdp.evaluate<MultiGroupP2pState>('window.p2p.p2p.getState()')
+    if (st && predicate(st)) {
+      return st
+    }
+    await delay(120)
+  }
+  return cdp.evaluate<MultiGroupP2pState>('window.p2p.p2p.getState()')
+}
+
 async function main(): Promise<void> {
   const assetsDir = join(process.cwd(), 'docs', 'assets')
   await mkdir(assetsDir, { recursive: true })
 
   const dirApp = await mkdtemp(join(tmpdir(), 'docs-app-'))
-  const dirPeer = await mkdtemp(join(tmpdir(), 'docs-peer-'))
-  const tempDirs = [dirApp, dirPeer]
+  const dirPeerBeta = await mkdtemp(join(tmpdir(), 'docs-peer-beta-'))
+  const dirPeerGamma = await mkdtemp(join(tmpdir(), 'docs-peer-gamma-'))
+  const tempDirs = [dirApp, dirPeerBeta, dirPeerGamma]
   const children: ChildProcess[] = []
-  let headlessPeer: PeerEngine | null = null
+  let peerBeta: PeerEngine | null = null
+  let peerGamma: PeerEngine | null = null
   let cdp: CdpClient | null = null
 
   try {
-    const testGroupId = 'engineering-team'
-    const testToken = Buffer.alloc(32, 101).toString('base64url')
+    const ownerGroupId = 'engineering-team'
+    const secondaryGroupId = 'research-lab'
+    const secondaryToken = Buffer.alloc(32, 102).toString('base64url')
 
     const server = await createSignalingServer({
       host: '127.0.0.1',
       port: 0,
-      groups: [{ groupId: testGroupId, token: testToken }]
+      groups: [{ groupId: secondaryGroupId, token: secondaryToken }]
     })
     const signalingUrl = `ws://127.0.0.1:${server.address.port}/signal`
-    const groupKey = makeGroupKey(signalingUrl, testGroupId)
+    const ownerGroupKey = makeGroupKey(signalingUrl, ownerGroupId)
+    const secondaryGroupKey = makeGroupKey(signalingUrl, secondaryGroupId)
 
     // Pre-seed shared files in app
     const file1Content = Buffer.alloc(48 * 1024, 65) // 48 KiB
@@ -154,38 +181,58 @@ async function main(): Promise<void> {
 
     const appStore = await createMultiGroupPeerStore(dirApp)
     await appStore.setDisplayName('P2P Core Architect')
-
-    await appStore.upsertGroup({
-      groupKey,
-      signalingUrl,
-      groupId: testGroupId,
-      supernodeEligible: true,
-      autoJoin: true,
-      credentialCiphertext: null
-    })
-
     await appStore.addSharedFile({
       fileId: randomUUID(),
       path: file1Path,
-      groupKeys: [groupKey]
+      groupKeys: [ownerGroupKey]
     })
     await appStore.addSharedFile({
       fileId: randomUUID(),
       path: file2Path,
-      groupKeys: [groupKey]
+      groupKeys: [ownerGroupKey, secondaryGroupKey]
     })
 
-    // Pre-seed file on headless peer
-    const peerFileContent = Buffer.alloc(32 * 1024, 77)
-    const peerFilePath = join(dirPeer, 'cluster-consensus-raft-paper.pdf')
-    await writeFile(peerFilePath, peerFileContent)
+    // Identical file shared by BOTH Beta & Gamma to demonstrate Swarm Aggregation (2 sources)
+    const consensusContent = Buffer.alloc(32 * 1024, 77)
+    const betaConsensusPath = join(dirPeerBeta, 'cluster-consensus-raft-paper.pdf')
+    const gammaConsensusPath = join(dirPeerGamma, 'cluster-consensus-raft-paper.pdf')
+    await writeFile(betaConsensusPath, consensusContent)
+    await writeFile(gammaConsensusPath, consensusContent)
 
-    const peerStore = await createMultiGroupPeerStore(dirPeer)
-    await peerStore.setDisplayName('Peer-Node-Beta')
-    await peerStore.addSharedFile({
+    // Medium file for Stopped -> Resume state in Recent History (16 MiB)
+    const stoppedFileContent = Buffer.alloc(16 * 1024 * 1024, 83)
+    const gammaStoppedPath = join(dirPeerGamma, 'raft-snapshot-segment.bin')
+    await writeFile(gammaStoppedPath, stoppedFileContent)
+
+    // Large file for Active Transfer mid-flight capture (64 MiB)
+    const activeFileContent = Buffer.alloc(64 * 1024 * 1024, 68)
+    const betaActivePath = join(dirPeerBeta, 'distributed-telemetry-dataset.bin')
+    await writeFile(betaActivePath, activeFileContent)
+
+    const betaStore = await createMultiGroupPeerStore(dirPeerBeta)
+    await betaStore.setDisplayName('Peer-Node-Beta')
+    await betaStore.addSharedFile({
       fileId: randomUUID(),
-      path: peerFilePath,
-      groupKeys: [groupKey]
+      path: betaConsensusPath,
+      groupKeys: [ownerGroupKey]
+    })
+    await betaStore.addSharedFile({
+      fileId: randomUUID(),
+      path: betaActivePath,
+      groupKeys: [ownerGroupKey]
+    })
+
+    const gammaStore = await createMultiGroupPeerStore(dirPeerGamma)
+    await gammaStore.setDisplayName('Peer-Node-Gamma')
+    await gammaStore.addSharedFile({
+      fileId: randomUUID(),
+      path: gammaConsensusPath,
+      groupKeys: [ownerGroupKey]
+    })
+    await gammaStore.addSharedFile({
+      fileId: randomUUID(),
+      path: gammaStoppedPath,
+      groupKeys: [ownerGroupKey]
     })
 
     // Launch Electron with CDP
@@ -196,7 +243,11 @@ async function main(): Promise<void> {
       ['.', `--data-dir=${dirApp}`, `--remote-debugging-port=${cdpPort}`],
       {
         stdio: 'ignore',
-        env: { ...process.env, ELECTRON_ENABLE_LOGGING: '1' }
+        env: {
+          ...process.env,
+          ELECTRON_ENABLE_LOGGING: '1',
+          P2P_CDP_DOWNLOAD_DIR: join(dirApp, 'downloads')
+        }
       }
     )
     children.push(child)
@@ -227,95 +278,205 @@ async function main(): Promise<void> {
       mobile: false
     })
 
-    // Connect app to group via window.p2p.p2p.joinGroup
-    console.log('[Docs Screenshot] Joining group from Electron UI...')
+    // 1. Electron UI creates Group 1 (becomes Group Owner) first so it's selected, then joins Group 2 (Ordinary Peer)
+    console.log('[Docs Screenshot] Creating Owner group and joining Secondary group from Electron UI...')
     await cdp.evaluate(`
-      window.p2p.p2p.joinGroup({
-        invitation: { version: 2, signalingUrl: '${signalingUrl}', groupId: '${testGroupId}', token: '${testToken}' },
+      window.p2p.p2p.createGroup({
+        signalingUrl: '${signalingUrl}',
+        groupId: '${ownerGroupId}',
         displayName: 'P2P Core Architect',
         supernodeEligible: true,
+        relayOnly: false,
+        autoJoin: true
+      })
+    `)
+    await waitForAppState(
+      cdp,
+      (st) => {
+        const g1 = st.groups.find((g) => g.groupKey === ownerGroupKey)
+        return Boolean(g1?.network.status === 'connected' && g1.inviteCode)
+      },
+      10000
+    )
+    await cdp.evaluate(`
+      window.p2p.p2p.joinGroup({
+        invitation: { version: 2, signalingUrl: '${signalingUrl}', groupId: '${secondaryGroupId}', token: '${secondaryToken}' },
+        displayName: 'P2P Core Architect',
+        supernodeEligible: false,
         relayOnly: false,
         rememberInvitation: true,
         autoJoin: true
       })
     `)
 
-    // Start headless peer
-    console.log('[Docs Screenshot] Starting headless peer...')
-    headlessPeer = await createPeerEngine({ dataDirectory: dirPeer })
-    await headlessPeer.joinGroup({
-      invitation: { version: 2, signalingUrl, groupId: testGroupId, token: testToken },
+    const afterOwnerCreate = await waitForAppState(
+      cdp,
+      (st) => {
+        const g1 = st.groups.find((g) => g.groupKey === ownerGroupKey)
+        const g2 = st.groups.find((g) => g.groupKey === secondaryGroupKey)
+        return Boolean(g1?.network.status === 'connected' && g1.inviteCode && g2?.network.status === 'connected')
+      },
+      10000
+    )
+
+    const ownerInviteCode = afterOwnerCreate.groups.find((g) => g.groupKey === ownerGroupKey)?.inviteCode
+    if (!ownerInviteCode) {
+      throw new Error('Failed to retrieve Owner inviteCode for engineering-team')
+    }
+
+    // 2. Start Headless Peers Beta and Gamma
+    console.log('[Docs Screenshot] Starting Peer-Node-Beta and Peer-Node-Gamma...')
+    peerBeta = await createPeerEngine({ dataDirectory: dirPeerBeta })
+    await peerBeta.joinGroup({
+      invitation: { version: 2, signalingUrl, groupId: ownerGroupId, token: ownerInviteCode },
       displayName: 'Peer-Node-Beta',
+      supernodeEligible: true,
+      relayOnly: false,
+      rememberInvitation: false,
+      autoJoin: false
+    })
+    await peerBeta.joinGroup({
+      invitation: { version: 2, signalingUrl, groupId: secondaryGroupId, token: secondaryToken },
+      displayName: 'Peer-Node-Beta',
+      supernodeEligible: true,
+      relayOnly: false,
+      rememberInvitation: false,
+      autoJoin: false
+    })
+
+    peerGamma = await createPeerEngine({ dataDirectory: dirPeerGamma })
+    await peerGamma.joinGroup({
+      invitation: { version: 2, signalingUrl, groupId: ownerGroupId, token: ownerInviteCode },
+      displayName: 'Peer-Node-Gamma',
       supernodeEligible: false,
       relayOnly: false,
       rememberInvitation: false,
       autoJoin: false
     })
 
-    // Wait for mesh connection
-    console.log('[Docs Screenshot] Awaiting mesh connection...')
-    const { promise: meshPromise, resolve: resolveMesh } = Promise.withResolvers<void>()
-    const checkMesh = () => {
-      const g = headlessPeer?.getState().groups.find((gr) => gr.groupKey === groupKey)
-      if (g && g.network.links.some((l) => l.state === 'open')) {
-        resolveMesh()
-      } else {
-        setTimeout(checkMesh, 200)
+    // Wait for mesh links to open on app
+    console.log('[Docs Screenshot] Awaiting multi-peer mesh links...')
+    await waitForAppState(
+      cdp,
+      (st) => {
+        const g1 = st.groups.find((g) => g.groupKey === ownerGroupKey)
+        return Boolean(g1 && g1.network.links.filter((l) => l.state === 'open').length >= 2)
+      },
+      10000
+    )
+    // Allow catalog sync batches to settle on Supernode
+    await delay(1000)
+
+    // 3. Peer-Node-Beta downloads whitepaper from app -> Completed transfer row
+    console.log('[Docs Screenshot] Completing initial upload transfer to Peer-Node-Beta...')
+    const { promise: betaSearchPromise, resolve: resolveBetaSearch } = Promise.withResolvers<void>()
+    const unsubBeta = peerBeta.subscribe((st) => {
+      const g = st.groups.find((gr) => gr.groupKey === ownerGroupKey)
+      if (g && g.search.results.length > 0) {
+        unsubBeta()
+        resolveBetaSearch()
+      }
+    })
+    await peerBeta.search(ownerGroupKey, 'whitepaper')
+    await Promise.race([betaSearchPromise, delay(5000)])
+    const betaResults = peerBeta.getState().groups.find((g) => g.groupKey === ownerGroupKey)?.search.results
+    if (betaResults && betaResults.length > 0) {
+      await peerBeta.download(ownerGroupKey, betaResults[0].resultId, join(dirPeerBeta, 'downloaded-whitepaper.pdf'))
+      await waitForAppState(
+        cdp,
+        (st) => st.transfers.some((t) => t.fileName === 'distributed-systems-whitepaper.pdf' && t.state === 'completed'),
+        8000
+      )
+    }
+
+    // 4. App downloads raft-snapshot-segment.bin partially, then stops it -> Stopped row in Recent History
+    console.log('[Docs Screenshot] Creating Stopped transfer in Recent History...')
+    await cdp.evaluate(`window.p2p.p2p.search('${ownerGroupKey}', 'snapshot')`)
+    const snapshotSearchState = await waitForAppState(
+      cdp,
+      (st) => Boolean(st.groups.find((g) => g.groupKey === ownerGroupKey)?.search.results.some((r) => r.file.name === 'raft-snapshot-segment.bin')),
+      6000
+    )
+    const snapshotRes = snapshotSearchState.groups
+      .find((g) => g.groupKey === ownerGroupKey)
+      ?.search.results.find((r) => r.file.name === 'raft-snapshot-segment.bin')
+    if (snapshotRes) {
+      await cdp.evaluate(`window.p2p.p2p.download('${ownerGroupKey}', '${snapshotRes.resultId}')`)
+      const activeSnap = await waitForAppState(
+        cdp,
+        (st) => st.transfers.some((t) => t.fileName === 'raft-snapshot-segment.bin' && t.state === 'transferring' && t.transferredBytes > 0),
+        8000
+      )
+      const snapTransfer = activeSnap.transfers.find((t) => t.fileName === 'raft-snapshot-segment.bin')
+      if (snapTransfer) {
+        await cdp.evaluate(`window.p2p.p2p.stopTransfer('${snapTransfer.id}')`)
+        await waitForAppState(
+          cdp,
+          (st) => st.transfers.some((t) => t.id === snapTransfer.id && t.state === 'failed' && Boolean(t.canResume)),
+          5000
+        )
       }
     }
-    checkMesh()
-    await Promise.race([meshPromise, delay(8000)])
 
-    // Headless peer downloads a file from app to populate transfers
-    try {
-      console.log('[Docs Screenshot] Initiating headless peer search and transfer...')
-      const { promise: searchPromise, resolve: resolveSearch } = Promise.withResolvers<void>()
-      const unsub = headlessPeer.subscribe((st) => {
-        const g = st.groups.find((gr) => gr.groupKey === groupKey)
-        if (g && g.search.results.length > 0) {
-          unsub()
-          resolveSearch()
-        }
-      })
-      await headlessPeer.search(groupKey, 'whitepaper')
-      await Promise.race([searchPromise, delay(5000)])
+    // 5. App searches for 'consensus' to populate Search view with 2 Swarm sources (Beta + Gamma)
+    console.log('[Docs Screenshot] Searching consensus for 2-source Swarm Aggregation...')
+    await cdp.evaluate(`window.p2p.p2p.search('${ownerGroupKey}', 'consensus')`)
+    await waitForAppState(
+      cdp,
+      (st) => {
+        const res = st.groups.find((g) => g.groupKey === ownerGroupKey)?.search.results || []
+        return res.filter((r) => r.file.name === 'cluster-consensus-raft-paper.pdf').length >= 2
+      },
+      6000
+    )
 
-      const resList = headlessPeer.getState().groups.find((g) => g.groupKey === groupKey)?.search.results
-      if (resList && resList.length > 0) {
-        const dest = join(dirPeer, 'downloaded-whitepaper.pdf')
-        await headlessPeer.download(groupKey, resList[0].resultId, dest)
-        await delay(1500)
-      }
-    } catch (err) {
-      console.warn('[Docs Screenshot] Non-critical transfer prep warning:', err)
-    }
-
-    // App searches for paper to populate search view
-    try {
-      await cdp.evaluate(`
-        window.p2p.p2p.search('${groupKey}', 'consensus')
-      `)
-      await delay(1000)
-    } catch (err) {
-      console.warn('[Docs Screenshot] Non-critical search prep warning:', err)
-    }
-
-    // Now capture all required views
-    await captureView(cdp, 'Home', join(assetsDir, 'home-view.png'))
+    // Ensure Network selects engineering-team (Owner group) before capturing Home/Network/Library/Search
     await captureView(cdp, 'Network', join(assetsDir, 'network-view.png'))
     await captureView(cdp, 'Library', join(assetsDir, 'library-view.png'))
     await captureView(cdp, 'Search', join(assetsDir, 'search-view.png'))
-    await captureView(cdp, 'Transfers', join(assetsDir, 'transfers-view.png'))
-    await captureView(cdp, 'Appearance', join(assetsDir, 'appearance-view.png'))
 
+    // 6. Start active 64 MiB download right before capturing Transfers & Home
+    console.log('[Docs Screenshot] Starting active transfer for Transfers & Home views...')
+    await cdp.evaluate(`window.p2p.p2p.search('${ownerGroupKey}', 'telemetry')`)
+    const telemetrySearch = await waitForAppState(
+      cdp,
+      (st) => Boolean(st.groups.find((g) => g.groupKey === ownerGroupKey)?.search.results.some((r) => r.file.name === 'distributed-telemetry-dataset.bin')),
+      6000
+    )
+    const telemetryRes = telemetrySearch.groups
+      .find((g) => g.groupKey === ownerGroupKey)
+      ?.search.results.find((r) => r.file.name === 'distributed-telemetry-dataset.bin')
+    if (telemetryRes) {
+      await cdp.evaluate(`window.p2p.p2p.download('${ownerGroupKey}', '${telemetryRes.resultId}')`)
+      await waitForAppState(
+        cdp,
+        (st) =>
+          st.transfers.some(
+            (t) =>
+              t.fileName === 'distributed-telemetry-dataset.bin' &&
+              t.state === 'transferring' &&
+              t.transferredBytes > 256 * 1024
+          ),
+        8000
+      )
+    }
+
+    await captureView(cdp, 'Transfers', join(assetsDir, 'transfers-view.png'), 250)
+    await captureView(cdp, 'Home', join(assetsDir, 'home-view.png'), 200)
+    await captureView(cdp, 'Appearance', join(assetsDir, 'appearance-view.png'), 250)
+
+    // Re-run 'consensus' search in background cleanup isn't needed since Search was already captured
     console.log('[Docs Screenshot] All views captured successfully!')
     await server.close()
   } finally {
     if (cdp) {
       await cdp.close().catch(() => {})
     }
-    if (headlessPeer) {
-      await headlessPeer.dispose().catch(() => {})
+    if (peerBeta) {
+      await peerBeta.dispose().catch(() => {})
+    }
+    if (peerGamma) {
+      await peerGamma.dispose().catch(() => {})
     }
     for (const c of children) {
       try {

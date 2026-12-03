@@ -378,14 +378,25 @@ function registerIpcHandlers(): void {
       return { ok: false, code: 'NOT_FOUND', message: 'Search result not found or expired' }
     }
     const defaultName = sanitizeDestinationFileName(resolved.file.name)
-    const saveResult = await dialog.showSaveDialog(mainWindow, {
-      defaultPath: defaultName
-    })
-    if (saveResult.canceled || !saveResult.filePath) {
-      return { ok: true }
+    const cdpSaveDir =
+      app.commandLine.hasSwitch('remote-debugging-port') && process.env.P2P_CDP_DOWNLOAD_DIR
+        ? process.env.P2P_CDP_DOWNLOAD_DIR
+        : null
+    let targetPath: string
+    if (cdpSaveDir) {
+      mkdirSync(cdpSaveDir, { recursive: true })
+      targetPath = join(cdpSaveDir, defaultName)
+    } else {
+      const saveResult = await dialog.showSaveDialog(mainWindow, {
+        defaultPath: defaultName
+      })
+      if (saveResult.canceled || !saveResult.filePath) {
+        return { ok: true }
+      }
+      targetPath = saveResult.filePath
     }
     try {
-      return await peerEngine.download(groupKey, resultId, saveResult.filePath)
+      return await peerEngine.download(groupKey, resultId, targetPath)
     } catch (err) {
       return mapToActionResult(err)
     }

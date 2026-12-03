@@ -201,7 +201,7 @@ export const Transfers: React.FC<TransfersProps> = ({
                         <span style={{ fontSize: '12px' }}>{formatPath(t.path)}</span>
                       </td>
                       <td>
-                        <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                        <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
                           {!isUploading && onStopTransfer && (t.state === 'connecting' || t.state === 'transferring') && (
                             <button
                               type="button"
@@ -315,7 +315,7 @@ export const Transfers: React.FC<TransfersProps> = ({
                       </td>
                       <td>
                         {hasDownloadActions ? (
-                          <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                          <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
                             {t.state === 'failed' && t.canResume && onResumeTransfer && t.direction === 'download' && (
                               <button
                                 type="button"

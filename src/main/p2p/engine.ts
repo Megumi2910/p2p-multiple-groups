@@ -43,6 +43,7 @@ import {
 import { LibraryManager } from './library.ts'
 import { SupernodeIndexManager, SearchResultsTracker } from './search-index.ts'
 import { TransferManager, type TransferAuthorizationContext } from './transfers.ts'
+import { createTransferHistoryStore } from './transfer-history-store.ts'
 import { createCredentialStore, type CredentialStore } from './credential-store.ts'
 import {
   createMultiGroupPeerStore,
@@ -226,6 +227,9 @@ export async function createPeerEngine(
     }
   }
 
+  const transferHistoryStore = createTransferHistoryStore(options.dataDirectory)
+  const initialTransferHistory = await transferHistoryStore.load()
+
   const transfers = new TransferManager({
     onStateChange: () => publishState(),
     isAuthorized: (context) => isTransferAuthorized(context),
@@ -241,7 +245,9 @@ export async function createPeerEngine(
         if (link) return link.path
       }
       return 'unknown'
-    }
+    },
+    historyStore: transferHistoryStore,
+    initialHistory: initialTransferHistory
   })
 
   const credentialStore = options.credentialStore ?? createCredentialStore({ dataDirectory: options.dataDirectory })

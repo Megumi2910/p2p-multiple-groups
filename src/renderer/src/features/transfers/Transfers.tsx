@@ -22,24 +22,19 @@ function formatBytes(bytes: number): string {
   return `${(bytes / Math.pow(1024, i)).toFixed(i > 0 ? 1 : 0)} ${units[i] || 'B'}`
 }
 
-function formatTimestamp(ts?: number): string {
-  if (!ts) return '—'
+function formatDateTime(ts?: number): { date: string; time: string } | null {
+  if (!ts) return null
   const d = new Date(ts)
-  const now = new Date()
-  const isSameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate()
-  if (isSameDay) {
-    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
+  const day = String(d.getDate()).padStart(2, '0')
+  const month = String(d.getMonth() + 1).padStart(2, '0')
+  const year = d.getFullYear()
+  const hours = String(d.getHours()).padStart(2, '0')
+  const minutes = String(d.getMinutes()).padStart(2, '0')
+  const seconds = String(d.getSeconds()).padStart(2, '0')
+  return {
+    date: `${day}/${month}/${year}`,
+    time: `${hours}:${minutes}:${seconds}`
   }
-  return d.toLocaleString([], {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false
-  })
 }
 
 function formatDuration(startedAt?: number, updatedAt?: number): string | null {
@@ -255,7 +250,7 @@ export const Transfers: React.FC<TransfersProps> = ({
                   <th>Direction</th>
                   <th>Peer</th>
                   <th>Size</th>
-                  <th>Time</th>
+                  <th>Date &amp; Time</th>
                   <th>Result</th>
                   <th>Actions</th>
                 </tr>
@@ -264,6 +259,7 @@ export const Transfers: React.FC<TransfersProps> = ({
                 {completedTransfers.map((t) => {
                   const groupDisplay = (t.groupKey && groupMap.get(t.groupKey)) || t.groupId || 'Default'
                   const ts = t.updatedAt ?? t.startedAt
+                  const formattedDt = formatDateTime(ts)
                   const duration = formatDuration(t.startedAt, t.updatedAt)
                   const isStopped = t.state === 'failed' && Boolean(t.canResume) && t.message === 'Stopped by user'
                   const hasDownloadActions =
@@ -295,11 +291,15 @@ export const Transfers: React.FC<TransfersProps> = ({
                       </td>
                       <td title={ts ? new Date(ts).toLocaleString() : undefined}>
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', whiteSpace: 'nowrap' }}>
-                          <span style={{ fontSize: '12px' }}>{formatTimestamp(ts)}</span>
-                          {duration && (
-                            <span style={{ fontSize: '11px', color: 'var(--muted)' }}>
-                              {duration}
-                            </span>
+                          {formattedDt ? (
+                            <>
+                              <span style={{ fontSize: '12px', fontWeight: 500 }}>{formattedDt.date}</span>
+                              <span style={{ fontSize: '11px', color: 'var(--muted)' }}>
+                                {formattedDt.time}{duration ? ` · ${duration}` : ''}
+                              </span>
+                            </>
+                          ) : (
+                            <span style={{ fontSize: '12px' }}>—</span>
                           )}
                         </div>
                       </td>

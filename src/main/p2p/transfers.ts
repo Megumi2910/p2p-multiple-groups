@@ -14,6 +14,10 @@ import {
   type TransferControlMessageV2,
   MAX_TRANSFER_CHUNK_SIZE
 } from '../../shared/p2p-wire.ts'
+import {
+  MAX_TRANSFER_HISTORY_ENTRIES,
+  type TransferHistoryStore
+} from './transfer-history-store.ts'
 
 export const MAX_CONCURRENT_DOWNLOADS = 2
 export const MAX_CONCURRENT_UPLOADS = 4
@@ -120,6 +124,8 @@ export interface TransferCallbacks {
   getAuthorizedFile: (context: TransferAuthorizationContext) => Promise<{ path: string; size: number; sha256: string }>
   isAuthorized: (context: TransferAuthorizationContext) => boolean
   getPeerPath: (peerId: string) => P2pCandidatePath
+  historyStore?: TransferHistoryStore
+  initialHistory?: MultiGroupTransfer[]
 }
 
 interface TransferSession {
@@ -168,10 +174,19 @@ export class TransferManager {
   private readonly terminalHistory: MultiGroupTransfer[] = []
   private readonly resumableDownloads = new Map<string, ResumableDownloadRecord>()
   private readonly callbacks: TransferCallbacks
+  private readonly historyStore?: TransferHistoryStore
   private isDisposed = false
 
   constructor(callbacks: TransferCallbacks) {
     this.callbacks = callbacks
+    this.historyStore = callbacks.historyStore
+    if (callbacks.initialHistory && callbacks.initialHistory.length > 0) {
+      this.terminalHistory.push(...callbacks.initialHistory.slice(0, MAX_TRANSFER_HISTORY_ENTRIES))
+    }
+  }
+
+  private persistHistory(): void {
+    this.historyStore?.save(this.terminalHistory)
   }
 
   getResumableDownload(transferId: string): ResumableDownloadRecord | undefined {
@@ -328,6 +343,7 @@ export class TransferManager {
     const histIdx = this.terminalHistory.findIndex((t) => t.id === params.transferId)
     if (histIdx !== -1) {
       this.terminalHistory.splice(histIdx, 1)
+      this.persistHistory()
     }
 
     const now = Date.now()
@@ -1039,6 +1055,7 @@ export class TransferManager {
         hist.state = 'cancelled'
         hist.message = 'Transfer cancelled.'
         hist.updatedAt = Date.now()
+        this.persistHistory()
       }
       this.callbacks.onStateChange()
     }
@@ -1295,9 +1312,10 @@ export class TransferManager {
       startedAt: session.startedAt,
       updatedAt: session.updatedAt
     })
-    if (this.terminalHistory.length > 50) {
-      this.terminalHistory.pop()
+    if (this.terminalHistory.length > MAX_TRANSFER_HISTORY_ENTRIES) {
+      this.terminalHistory.length = MAX_TRANSFER_HISTORY_ENTRIES
     }
+    this.persistHistory()
   }
 
   async dispose(): Promise<void> {
@@ -1308,6 +1326,7 @@ export class TransferManager {
       await this.cancelSession(session, false)
     }
     this.transfers.clear()
+    await this.historyStore?.flush()
     this.terminalHistory.length = 0
   }
 }

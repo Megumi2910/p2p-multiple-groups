@@ -648,33 +648,21 @@ export const Network: React.FC<NetworkProps> = ({
                           {selectedGroup.isOwner && (
                             <td>
                               {!isSelf && (
-                                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                                  <button
-                                    type="button"
-                                    className="action-button secondary-button"
-                                    style={{ padding: '1px 6px', fontSize: '11px', color: 'var(--danger)' }}
-                                    onClick={() => handleRemoveMember(selectedGroup.groupKey, m.peerId, false)}
-                                    disabled={isSubmitting}
-                                    title="Remove member from current session (keeps existing invite code)"
-                                  >
-                                    Remove
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="action-button secondary-button"
-                                    style={{
-                                      padding: '1px 6px',
-                                      fontSize: '11px',
-                                      color: 'var(--danger)',
-                                      borderColor: 'var(--danger)'
-                                    }}
-                                    onClick={() => handleRemoveMember(selectedGroup.groupKey, m.peerId, true)}
-                                    disabled={isSubmitting}
-                                    title="Remove member and immediately rotate the invite code so they cannot rejoin with the old code"
-                                  >
-                                    Remove &amp; Rotate
-                                  </button>
-                                </div>
+                                <button
+                                  type="button"
+                                  className="action-button secondary-button"
+                                  style={{
+                                    padding: '1px 6px',
+                                    fontSize: '11px',
+                                    color: 'var(--danger)',
+                                    borderColor: 'var(--danger)'
+                                  }}
+                                  onClick={() => handleRemoveMember(selectedGroup.groupKey, m.peerId, true)}
+                                  disabled={isSubmitting}
+                                  title="Remove member and immediately rotate the invite code so they cannot rejoin with the old code"
+                                >
+                                  Remove &amp; Rotate
+                                </button>
                               )}
                             </td>
                           )}

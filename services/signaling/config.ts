@@ -3,6 +3,7 @@ import {
   validateInviteCode,
   validateSignalingUrl
 } from '../../src/shared/p2p.ts'
+import { deriveDbEncryptionKey } from './group-store.ts'
 import type { SignalingOptions } from './server.ts'
 
 export interface ParsedSignalingConfig extends SignalingOptions {
@@ -108,7 +109,7 @@ export function loadSignalingOptions(env: NodeJS.ProcessEnv = process.env): Pars
     throw new Error('TURN_URL, TURN_USERNAME, and TURN_CREDENTIAL must all be set together')
   }
 
-  // Optional empty dynamic group GC TTL (ms)
+  // Optional empty dynamic group GC / RAM eviction TTL (ms)
   let emptyGroupTtlMs: number | undefined
   const rawEmptyGroupTtlMs = env.P2P_MULTIPLE_GROUPS_EMPTY_GROUP_TTL_MS
   if (rawEmptyGroupTtlMs && rawEmptyGroupTtlMs.trim().length > 0) {
@@ -119,11 +120,45 @@ export function loadSignalingOptions(env: NodeJS.ProcessEnv = process.env): Pars
     emptyGroupTtlMs = parsedTtl
   }
 
+  // Optional persistent group registry store (PostgreSQL or SQLite)
+  const rawDatabaseUrl = (env.P2P_MULTIPLE_GROUPS_DATABASE_URL || env.DATABASE_URL || '').trim()
+  const rawSqlitePath = (env.P2P_MULTIPLE_GROUPS_SQLITE_PATH || '').trim()
+  if (rawDatabaseUrl && rawSqlitePath) {
+    throw new Error(
+      'Cannot configure both PostgreSQL (P2P_MULTIPLE_GROUPS_DATABASE_URL/DATABASE_URL) and SQLite (P2P_MULTIPLE_GROUPS_SQLITE_PATH) at the same time'
+    )
+  }
+
+  let databaseUrl: string | undefined
+  if (rawDatabaseUrl) {
+    let parsedDb: URL
+    try {
+      parsedDb = new URL(rawDatabaseUrl)
+    } catch {
+      throw new Error('Invalid PostgreSQL database URL format')
+    }
+    if (parsedDb.protocol !== 'postgres:' && parsedDb.protocol !== 'postgresql:') {
+      throw new Error('Database URL protocol must be postgres: or postgresql:')
+    }
+    databaseUrl = rawDatabaseUrl
+  }
+
+  const sqlitePath = rawSqlitePath || undefined
+
+  const rawDbEncryptionKey = (env.P2P_MULTIPLE_GROUPS_DB_ENCRYPTION_KEY || '').trim()
+  if (rawDbEncryptionKey) {
+    deriveDbEncryptionKey(rawDbEncryptionKey)
+  }
+  const dbEncryptionKey = rawDbEncryptionKey || undefined
+
   return {
     host,
     port,
     groups,
     emptyGroupTtlMs,
+    databaseUrl,
+    sqlitePath,
+    dbEncryptionKey,
     publicSignalUrl: publicSignalUrl || undefined,
     stunUrl: stunUrl || undefined,
     turnHost: turnHost || undefined,

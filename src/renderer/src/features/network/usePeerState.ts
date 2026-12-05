@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
-import type {
-  ActionResult,
-  CreateGroupOptions,
-  GroupKey,
-  JoinGroupOptions,
-  MultiGroupP2pState
+import {
+  DEFAULT_SIGNALING_URL,
+  type ActionResult,
+  type CreateGroupOptions,
+  type GroupKey,
+  type JoinGroupOptions,
+  type MultiGroupP2pState
 } from '../../../../shared/p2p.ts'
 
 const DEFAULT_STATE: MultiGroupP2pState = {
@@ -13,7 +14,7 @@ const DEFAULT_STATE: MultiGroupP2pState = {
     peerId: '',
     displayName: ''
   },
-  defaultSignalingUrl: 'ws://127.0.0.1:8787/signal',
+  defaultSignalingUrl: DEFAULT_SIGNALING_URL,
   relayOnly: false,
   groups: [],
   library: {
@@ -103,11 +104,14 @@ export function usePeerState() {
     return bridge.p2p.rotateGroupInvite(groupKey)
   }, [])
 
-  const removeGroupMember = useCallback(async (groupKey: GroupKey, targetPeerId: string): Promise<ActionResult> => {
-    const bridge = getBridge()
-    if (!bridge?.p2p?.removeGroupMember) return { ok: false, code: 'IO_ERROR', message: 'Bridge unavailable' }
-    return bridge.p2p.removeGroupMember(groupKey, targetPeerId)
-  }, [])
+  const removeGroupMember = useCallback(
+    async (groupKey: GroupKey, targetPeerId: string, rotateInvite?: boolean): Promise<ActionResult> => {
+      const bridge = getBridge()
+      if (!bridge?.p2p?.removeGroupMember) return { ok: false, code: 'IO_ERROR', message: 'Bridge unavailable' }
+      return bridge.p2p.removeGroupMember(groupKey, targetPeerId, rotateInvite)
+    },
+    []
+  )
 
   const deleteGroup = useCallback(async (groupKey: GroupKey): Promise<ActionResult> => {
     const bridge = getBridge()

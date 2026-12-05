@@ -8,4 +8,9 @@ services:
       - .env
     ports:
       - "${P2P_MULTIPLE_GROUPS_SIGNAL_PORT:-8787}:8787"
+    volumes:
+      - signaling_data:/app/data
     restart: unless-stopped
+
+volumes:
+  signaling_data:

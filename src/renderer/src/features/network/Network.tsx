@@ -6,7 +6,7 @@ import type {
   JoinGroupOptions,
   P2pGroupState
 } from '../../../../shared/p2p.ts'
-import { parseGroupInvitation } from '../../../../shared/p2p.ts'
+import { DEFAULT_SIGNALING_URL, parseGroupInvitation } from '../../../../shared/p2p.ts'
 
 interface NetworkProps {
   headingRef: React.RefObject<HTMLHeadingElement | null>
@@ -20,7 +20,7 @@ interface NetworkProps {
   onResumeGroup?: (groupKey: string) => Promise<ActionResult>
   onLeaveGroup?: (groupKey: string) => Promise<ActionResult>
   onRotateGroupInvite?: (groupKey: string) => Promise<ActionResult>
-  onRemoveGroupMember?: (groupKey: string, targetPeerId: string) => Promise<ActionResult>
+  onRemoveGroupMember?: (groupKey: string, targetPeerId: string, rotateInvite?: boolean) => Promise<ActionResult>
   onDeleteGroup?: (groupKey: string) => Promise<ActionResult>
   onSetGroupAutoJoin?: (groupKey: string, autoJoin: boolean) => Promise<ActionResult>
   onSetGroupEligibility?: (groupKey: string, eligible: boolean) => Promise<ActionResult>
@@ -34,7 +34,7 @@ export const Network: React.FC<NetworkProps> = ({
   selectedGroupKey = null,
   onSelectGroup,
   identity,
-  defaultSignalingUrl = 'ws://127.0.0.1:8787/signal',
+  defaultSignalingUrl = DEFAULT_SIGNALING_URL,
   onCreateGroup,
   onJoinGroup,
   onResumeGroup,
@@ -68,10 +68,24 @@ export const Network: React.FC<NetworkProps> = ({
   const [actionMessage, setActionMessage] = useState<string | null>(null)
   const [copiedCode, setCopiedCode] = useState(false)
   const [confirmDeleteGroupKey, setConfirmDeleteGroupKey] = useState<string | null>(null)
+  const [pendingForgetGroup, setPendingForgetGroup] = useState<{ groupKey: string; groupId: string } | null>(null)
+  const [forgetConfirmInput, setForgetConfirmInput] = useState('')
 
   React.useEffect(() => {
     setConfirmDeleteGroupKey(null)
   }, [selectedGroupKey])
+
+  React.useEffect(() => {
+    if (!pendingForgetGroup) return
+    const handleKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape' && !isSubmitting) {
+        setPendingForgetGroup(null)
+        setForgetConfirmInput('')
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [pendingForgetGroup, isSubmitting])
 
   React.useEffect(() => {
     if (identity?.displayName && !displayName) {
@@ -213,7 +227,7 @@ export const Network: React.FC<NetworkProps> = ({
     }
   }
 
-  const handleForgetClick = async (groupKey: string): Promise<void> => {
+  const executeForgetGroup = async (groupKey: string): Promise<void> => {
     if (!onForgetGroup) return
     setIsSubmitting(true)
     setFormError(null)
@@ -223,6 +237,27 @@ export const Network: React.FC<NetworkProps> = ({
     if (!res.ok) {
       setFormError(`${res.code}: ${res.message}`)
     }
+  }
+
+  const handleForgetClick = async (groupKey: string, groupId: string, isOwner: boolean): Promise<void> => {
+    if (!onForgetGroup) return
+    if (isOwner) {
+      setPendingForgetGroup({ groupKey, groupId })
+      setForgetConfirmInput('')
+      return
+    }
+    await executeForgetGroup(groupKey)
+  }
+
+  const handleConfirmOwnerForget = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault()
+    if (!pendingForgetGroup) return
+    const expectedPhrase = `forget ${pendingForgetGroup.groupId}`
+    if (forgetConfirmInput.trim() !== expectedPhrase) return
+    const targetKey = pendingForgetGroup.groupKey
+    setPendingForgetGroup(null)
+    setForgetConfirmInput('')
+    await executeForgetGroup(targetKey)
   }
 
   const handleRotateInvite = async (groupKey: string): Promise<void> => {
@@ -239,17 +274,25 @@ export const Network: React.FC<NetworkProps> = ({
     }
   }
 
-  const handleRemoveMember = async (groupKey: string, targetPeerId: string): Promise<void> => {
+  const handleRemoveMember = async (
+    groupKey: string,
+    targetPeerId: string,
+    rotateInvite = false
+  ): Promise<void> => {
     if (!onRemoveGroupMember) return
     setIsSubmitting(true)
     setFormError(null)
     setActionMessage(null)
-    const res = await onRemoveGroupMember(groupKey, targetPeerId)
+    const res = await onRemoveGroupMember(groupKey, targetPeerId, rotateInvite)
     setIsSubmitting(false)
     if (!res.ok) {
       setFormError(`${res.code}: ${res.message}`)
     } else {
-      setActionMessage('Member removed from group.')
+      setActionMessage(
+        rotateInvite
+          ? 'Member removed and invite code rotated. Remaining members received the updated code.'
+          : 'Member removed from group.'
+      )
     }
   }
 
@@ -434,7 +477,7 @@ export const Network: React.FC<NetworkProps> = ({
                             style={{ padding: '2px 8px', fontSize: '12px' }}
                             onClick={(e) => {
                               e.stopPropagation()
-                              handleForgetClick(g.groupKey)
+                              void handleForgetClick(g.groupKey, g.groupId, g.isOwner)
                             }}
                             disabled={isSubmitting}
                           >
@@ -605,15 +648,33 @@ export const Network: React.FC<NetworkProps> = ({
                           {selectedGroup.isOwner && (
                             <td>
                               {!isSelf && (
-                                <button
-                                  type="button"
-                                  className="action-button secondary-button"
-                                  style={{ padding: '1px 6px', fontSize: '11px', color: 'var(--danger)' }}
-                                  onClick={() => handleRemoveMember(selectedGroup.groupKey, m.peerId)}
-                                  disabled={isSubmitting}
-                                >
-                                  Remove
-                                </button>
+                                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                                  <button
+                                    type="button"
+                                    className="action-button secondary-button"
+                                    style={{ padding: '1px 6px', fontSize: '11px', color: 'var(--danger)' }}
+                                    onClick={() => handleRemoveMember(selectedGroup.groupKey, m.peerId, false)}
+                                    disabled={isSubmitting}
+                                    title="Remove member from current session (keeps existing invite code)"
+                                  >
+                                    Remove
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="action-button secondary-button"
+                                    style={{
+                                      padding: '1px 6px',
+                                      fontSize: '11px',
+                                      color: 'var(--danger)',
+                                      borderColor: 'var(--danger)'
+                                    }}
+                                    onClick={() => handleRemoveMember(selectedGroup.groupKey, m.peerId, true)}
+                                    disabled={isSubmitting}
+                                    title="Remove member and immediately rotate the invite code so they cannot rejoin with the old code"
+                                  >
+                                    Remove &amp; Rotate
+                                  </button>
+                                </div>
                               )}
                             </td>
                           )}
@@ -882,6 +943,82 @@ export const Network: React.FC<NetworkProps> = ({
           </form>
         )}
       </div>
+
+      {/* GitHub-style Confirmation Modal when Group Owner clicks Forget */}
+      {pendingForgetGroup && (
+        <div
+          className="confirm-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="owner-forget-modal-title"
+          onClick={() => {
+            if (!isSubmitting) {
+              setPendingForgetGroup(null)
+              setForgetConfirmInput('')
+            }
+          }}
+        >
+          <div className="confirm-modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="confirm-modal-header">
+              <h3 id="owner-forget-modal-title" className="confirm-modal-title">
+                Forget owned group &ldquo;{pendingForgetGroup.groupId}&rdquo;?
+              </h3>
+            </div>
+            <div className="confirm-modal-warning" role="alert">
+              <strong>Warning — Owner privileges will be permanently lost on this device.</strong>
+              <p>
+                Forgetting this group deletes your local <code>ownerSecret</code> and saved invite code. Even if you
+                rejoin later, you will no longer be able to rotate invite codes, remove members, delete the group, or
+                auto-reseed it after a server restart.
+              </p>
+              <p style={{ marginTop: '6px' }}>
+                Use <strong>Leave</strong> to disconnect temporarily, or <strong>Delete Group</strong> to shut down the
+                group permanently.
+              </p>
+            </div>
+            <form onSubmit={handleConfirmOwnerForget} className="confirm-modal-form">
+              <label htmlFor="p2p-forget-confirm-input" className="confirm-modal-label">
+                To confirm, type <code className="code-text">forget {pendingForgetGroup.groupId}</code> below:
+              </label>
+              <input
+                id="p2p-forget-confirm-input"
+                type="text"
+                className="text-input"
+                value={forgetConfirmInput}
+                onChange={(e) => setForgetConfirmInput(e.target.value)}
+                placeholder={`forget ${pendingForgetGroup.groupId}`}
+                autoFocus
+                autoComplete="off"
+                spellCheck={false}
+                disabled={isSubmitting}
+              />
+              <div className="confirm-modal-actions">
+                <button
+                  type="button"
+                  className="action-button secondary-button"
+                  onClick={() => {
+                    setPendingForgetGroup(null)
+                    setForgetConfirmInput('')
+                  }}
+                  disabled={isSubmitting}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="action-button danger-button"
+                  disabled={
+                    isSubmitting ||
+                    forgetConfirmInput.trim() !== `forget ${pendingForgetGroup.groupId}`
+                  }
+                >
+                  {isSubmitting ? 'Forgetting...' : 'I understand, forget this group'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </section>
   )
 }

@@ -1,6 +1,8 @@
 {
   "name": "p2p-multiple-groups",
   "version": "0.1.0",
+  "description": "Encrypted multi-group hybrid P2P file sharing desktop application",
+  "author": "p2p-multiple-groups",
   "private": true,
   "type": "module",
   "main": "./out/main/index.js",
@@ -18,6 +20,8 @@
     "test:e2e": "node --test tests/electron-e2e.test.ts",
     "test": "npm run test:unit && npm run test:p2p && npm run test:e2e",
     "build": "npm run typecheck && electron-vite build",
+    "dist:dir": "npm run build && electron-builder --win --dir --config electron-builder.config.mjs",
+    "dist:win": "npm run build && electron-builder --win --config electron-builder.config.mjs",
     "signal:start": "node --env-file-if-exists=.env services/signaling/index.ts",
     "signal:invite": "node --env-file-if-exists=.env scripts/create-invite.ts",
     "docker:build": "docker build -t p2p-multiple-groups-signaling .",
@@ -27,6 +31,7 @@
     "docs:open": "node scripts/open-docs.js"
   },
   "dependencies": {
+    "pg": "^8.23.1",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "werift": "^0.24.4",
@@ -34,11 +39,13 @@
   },
   "devDependencies": {
     "@types/node": "22.20.3",
+    "@types/pg": "^8.23.1",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
     "@types/ws": "^8.18.1",
     "@vitejs/plugin-react": "5.2.0",
     "electron": "44.10.1",
+    "electron-builder": "^26.18.0",
     "electron-vite": "5.0.0",
     "typescript": "5.9.3",
     "vite": "7.3.7"

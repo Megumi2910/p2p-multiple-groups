@@ -1,6 +1,9 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import WebSocket from 'ws'
 import { createSignalingServer } from '../services/signaling/server.ts'
 import type {
@@ -1193,6 +1196,259 @@ describe('Multi-Group Multiplexed Signaling V2', () => {
       wsNew.close()
     } finally {
       await server3.close()
+    }
+  })
+
+  it('persists dynamic groups in SQLite across RAM eviction and server restarts so non-owner members rejoin without waiting for owner', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'p2p-sqlite-signaling-'))
+    const sqlitePath = join(tempDir, 'signaling.sqlite')
+    const dbEncryptionKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+
+    const waitForMessage = <T extends ServerSignalingMessageV2>(
+      ws: WebSocket,
+      predicate: (msg: ServerSignalingMessageV2) => msg is T
+    ): Promise<T> => {
+      return new Promise((resolve) => {
+        const handler = (d: WebSocket.RawData) => {
+          const msg = JSON.parse(d.toString('utf-8')) as ServerSignalingMessageV2
+          if (predicate(msg)) {
+            ws.off('message', handler)
+            resolve(msg)
+          }
+        }
+        ws.on('message', handler)
+      })
+    }
+
+    const connectAndRegister = async (port: number, bearer: string, peerId: string, displayName: string): Promise<WebSocket> => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/signal`, {
+        headers: { Authorization: `Bearer ${bearer}` }
+      })
+      await new Promise<void>((r) => ws.on('open', r))
+      const welcomeP = waitForMessage(ws, (m): m is Extract<ServerSignalingMessageV2, { type: 'welcome' }> => m.type === 'welcome')
+      ws.send(JSON.stringify({ v: 2, type: 'register', peerId, displayName }))
+      await welcomeP
+      return ws
+    }
+
+    let server = await createSignalingServer({
+      host: '127.0.0.1',
+      port: 0,
+      groups: [],
+      sqlitePath,
+      dbEncryptionKey,
+      emptyGroupTtlMs: 80
+    })
+
+    const ownerPeerId = randomUUID()
+    const memberBId = randomUUID()
+    const memberCId = randomUUID()
+    const outsiderId = randomUUID()
+    const ownerSecret = 'sqlite-owner-secret-12345'
+
+    try {
+      assert.equal(server.storageMode, 'sqlite')
+
+      // 1. Owner creates group and disconnects -> wait past emptyGroupTtlMs so RAM state is evicted
+      const wsOwner = await connectAndRegister(server.address.port, 'create-group', ownerPeerId, 'Owner')
+      const createdP = waitForMessage(wsOwner, (m): m is GroupJoinedMessage => m.type === 'group-joined' && m.groupId === 'durable-team')
+      wsOwner.send(JSON.stringify({ v: 2, type: 'create-group', groupId: 'durable-team', ownerSecret, supernodeEligible: true }))
+      const created = await createdP
+      assert.ok(created.inviteCode)
+      const initialInviteCode = created.inviteCode
+      wsOwner.close()
+      await new Promise((r) => setTimeout(r, 150))
+
+      // 2. Even after RAM eviction, non-owner Member B rejoins by code-only WITHOUT owner online
+      const wsB1 = await connectAndRegister(server.address.port, initialInviteCode, memberBId, 'MemberB')
+      const joinB1P = waitForMessage(wsB1, (m): m is GroupJoinedMessage => m.type === 'group-joined' && m.groupId === 'durable-team')
+      wsB1.send(JSON.stringify({ v: 2, type: 'join-group', token: initialInviteCode, supernodeEligible: true }))
+      const joinB1 = await joinB1P
+      assert.equal(joinB1.groupId, 'durable-team')
+      assert.equal(joinB1.ownerPeerId, ownerPeerId)
+      wsB1.close()
+
+      // 3. Full server restart with same SQLite file
+      const port = server.address.port
+      await server.close()
+      server = await createSignalingServer({
+        host: '127.0.0.1',
+        port,
+        groups: [],
+        sqlitePath,
+        dbEncryptionKey,
+        emptyGroupTtlMs: 80
+      })
+
+      // Outsider cannot hijack durable-team after restart
+      const wsOut = await connectAndRegister(server.address.port, 'create-group', outsiderId, 'Outsider')
+      const existsErrP = waitForMessage(wsOut, (m): m is Extract<ServerSignalingMessageV2, { type: 'error' }> => m.type === 'error' && m.groupId === 'durable-team')
+      wsOut.send(JSON.stringify({ v: 2, type: 'create-group', groupId: 'durable-team', ownerSecret: 'hijack-secret-9999', supernodeEligible: true }))
+      assert.equal((await existsErrP).code, 'GROUP_EXISTS')
+      wsOut.close()
+
+      // Concurrent non-owner joins (Member B by groupId+token, Member C by code-only) succeed without Owner
+      const wsB2 = await connectAndRegister(server.address.port, initialInviteCode, memberBId, 'MemberB')
+      const wsC2 = await connectAndRegister(server.address.port, initialInviteCode, memberCId, 'MemberC')
+      const joinB2P = waitForMessage(wsB2, (m): m is GroupJoinedMessage => m.type === 'group-joined' && m.groupId === 'durable-team')
+      const joinC2P = waitForMessage(wsC2, (m): m is GroupJoinedMessage => m.type === 'group-joined' && m.groupId === 'durable-team')
+      wsB2.send(JSON.stringify({ v: 2, type: 'join-group', groupId: 'durable-team', token: initialInviteCode, supernodeEligible: true }))
+      wsC2.send(JSON.stringify({ v: 2, type: 'join-group', token: initialInviteCode, supernodeEligible: false }))
+      const [joinB2, joinC2] = await Promise.all([joinB2P, joinC2P])
+      assert.equal(joinB2.groupId, 'durable-team')
+      assert.equal(joinC2.groupId, 'durable-team')
+      wsB2.close()
+      wsC2.close()
+
+      // 4. Owner joins, rotates invite, then deletes group -> deleted group does NOT resurrect across restart
+      const wsOwner2 = await connectAndRegister(server.address.port, initialInviteCode, ownerPeerId, 'Owner')
+      const ownerRejoinP = waitForMessage(wsOwner2, (m): m is GroupJoinedMessage => m.type === 'group-joined' && m.groupId === 'durable-team')
+      wsOwner2.send(JSON.stringify({ v: 2, type: 'join-group', groupId: 'durable-team', token: initialInviteCode, ownerSecret, supernodeEligible: true }))
+      await ownerRejoinP
+
+      const rotP = waitForMessage(wsOwner2, (m): m is Extract<ServerSignalingMessageV2, { type: 'invite-rotated' }> => m.type === 'invite-rotated')
+      wsOwner2.send(JSON.stringify({ v: 2, type: 'rotate-invite', groupId: 'durable-team', ownerSecret }))
+      const rotated = await rotP
+      assert.notEqual(rotated.inviteCode, initialInviteCode)
+
+      const delP = waitForMessage(wsOwner2, (m): m is Extract<ServerSignalingMessageV2, { type: 'group-deleted' }> => m.type === 'group-deleted')
+      wsOwner2.send(JSON.stringify({ v: 2, type: 'delete-group', groupId: 'durable-team', ownerSecret }))
+      await delP
+      wsOwner2.close()
+
+      await server.close()
+      server = await createSignalingServer({
+        host: '127.0.0.1',
+        port,
+        groups: [],
+        sqlitePath,
+        dbEncryptionKey
+      })
+
+      // Owner attempting to rejoin deleted group with old ownerSecret must receive NOT_FOUND (no auto-reseed in DB mode)
+      const wsOwner3 = await connectAndRegister(server.address.port, rotated.inviteCode, ownerPeerId, 'Owner')
+      const notFoundP = waitForMessage(wsOwner3, (m): m is Extract<ServerSignalingMessageV2, { type: 'error' }> => m.type === 'error' && m.groupId === 'durable-team')
+      wsOwner3.send(JSON.stringify({ v: 2, type: 'join-group', groupId: 'durable-team', token: rotated.inviteCode, ownerSecret, supernodeEligible: true }))
+      assert.equal((await notFoundP).code, 'NOT_FOUND')
+      wsOwner3.close()
+    } finally {
+      await server.close()
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {})
+    }
+  })
+
+  it('atomically removes target member and rotates invite code without leaking new code to the kicked peer', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'p2p-remove-rotate-'))
+    const sqlitePath = join(tempDir, 'signaling.sqlite')
+    const server = await createSignalingServer({
+      host: '127.0.0.1',
+      port: 0,
+      groups: [],
+      sqlitePath
+    })
+
+    const waitForMessage = <T extends ServerSignalingMessageV2>(
+      ws: WebSocket,
+      predicate: (msg: ServerSignalingMessageV2) => msg is T
+    ): Promise<T> => {
+      return new Promise((resolve) => {
+        const handler = (d: WebSocket.RawData) => {
+          const msg = JSON.parse(d.toString('utf-8')) as ServerSignalingMessageV2
+          if (predicate(msg)) {
+            ws.off('message', handler)
+            resolve(msg)
+          }
+        }
+        ws.on('message', handler)
+      })
+    }
+
+    const connectAndRegister = async (bearer: string, peerId: string, displayName: string): Promise<WebSocket> => {
+      const ws = new WebSocket(`ws://127.0.0.1:${server.address.port}/signal`, {
+        headers: { Authorization: `Bearer ${bearer}` }
+      })
+      await new Promise<void>((r) => ws.on('open', r))
+      const welcomeP = waitForMessage(ws, (m): m is Extract<ServerSignalingMessageV2, { type: 'welcome' }> => m.type === 'welcome')
+      ws.send(JSON.stringify({ v: 2, type: 'register', peerId, displayName }))
+      await welcomeP
+      return ws
+    }
+
+    const ownerId = randomUUID()
+    const kickedId = randomUUID()
+    const keptId = randomUUID()
+    const ownerSecret = 'owner-remove-rotate-secret'
+
+    try {
+      const wsOwner = await connectAndRegister('create-group', ownerId, 'Owner')
+      const createdP = waitForMessage(wsOwner, (m): m is GroupJoinedMessage => m.type === 'group-joined' && m.groupId === 'secure-room')
+      wsOwner.send(JSON.stringify({ v: 2, type: 'create-group', groupId: 'secure-room', ownerSecret, supernodeEligible: true }))
+      const created = await createdP
+      const oldCode = created.inviteCode!
+
+      const wsKicked = await connectAndRegister(oldCode, kickedId, 'KickedMember')
+      const joinKickedP = waitForMessage(wsKicked, (m): m is GroupJoinedMessage => m.type === 'group-joined')
+      wsKicked.send(JSON.stringify({ v: 2, type: 'join-group', token: oldCode, supernodeEligible: false }))
+      await joinKickedP
+
+      const wsKept = await connectAndRegister(oldCode, keptId, 'KeptMember')
+      const joinKeptP = waitForMessage(wsKept, (m): m is GroupJoinedMessage => m.type === 'group-joined')
+      wsKept.send(JSON.stringify({ v: 2, type: 'join-group', token: oldCode, supernodeEligible: false }))
+      await joinKeptP
+
+      let kickedSawRotated = false
+      wsKicked.on('message', (d) => {
+        const msg = JSON.parse(d.toString('utf-8')) as ServerSignalingMessageV2
+        if (msg.type === 'invite-rotated') kickedSawRotated = true
+      })
+
+      const kickedEventP = waitForMessage(wsKicked, (m): m is Extract<ServerSignalingMessageV2, { type: 'group-kicked' }> => m.type === 'group-kicked')
+      const ownerRotatedP = waitForMessage(wsOwner, (m): m is Extract<ServerSignalingMessageV2, { type: 'invite-rotated' }> => m.type === 'invite-rotated')
+      const keptRotatedP = waitForMessage(wsKept, (m): m is Extract<ServerSignalingMessageV2, { type: 'invite-rotated' }> => m.type === 'invite-rotated')
+
+      wsOwner.send(
+        JSON.stringify({
+          v: 2,
+          type: 'remove-member',
+          groupId: 'secure-room',
+          targetPeerId: kickedId,
+          ownerSecret,
+          rotateInvite: true
+        })
+      )
+
+      const [kickedEvent, ownerRot, keptRot] = await Promise.all([kickedEventP, ownerRotatedP, keptRotatedP])
+      assert.equal(kickedEvent.reason, 'Removed by group owner')
+      assert.equal(ownerRot.inviteCode, keptRot.inviteCode)
+      assert.notEqual(ownerRot.inviteCode, oldCode)
+      assert.equal(kickedSawRotated, false, 'Kicked peer must NEVER receive the rotated invite code')
+
+      // Kicked peer trying to rejoin with old invite code must immediately get AUTH_FAILED
+      const authErrP = waitForMessage(wsKicked, (m): m is Extract<ServerSignalingMessageV2, { type: 'error' }> => m.type === 'error')
+      wsKicked.send(JSON.stringify({ v: 2, type: 'join-group', groupId: 'secure-room', token: oldCode, supernodeEligible: false }))
+      assert.equal((await authErrP).code, 'AUTH_FAILED')
+
+      // Removing an already-offline peer with rotateInvite: true still rotates the invite code
+      const secondRotP = waitForMessage(wsOwner, (m): m is Extract<ServerSignalingMessageV2, { type: 'invite-rotated' }> => m.type === 'invite-rotated')
+      wsOwner.send(
+        JSON.stringify({
+          v: 2,
+          type: 'remove-member',
+          groupId: 'secure-room',
+          targetPeerId: randomUUID(),
+          ownerSecret,
+          rotateInvite: true
+        })
+      )
+      const secondRot = await secondRotP
+      assert.notEqual(secondRot.inviteCode, ownerRot.inviteCode)
+
+      wsOwner.close()
+      wsKicked.close()
+      wsKept.close()
+    } finally {
+      await server.close()
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {})
     }
   })
 })

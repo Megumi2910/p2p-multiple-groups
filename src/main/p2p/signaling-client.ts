@@ -90,7 +90,7 @@ export class SignalingClient {
   private readonly pendingJoins = new Map<string, PendingJoin>()
   private readonly pendingLeaves = new Map<string, PendingLeave>()
   private readonly pendingRotations = new Map<string, { resolve: (code: string) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>()
-  private readonly pendingRemovals = new Map<string, { resolve: () => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>()
+  private readonly pendingRemovals = new Map<string, { resolve: () => void; reject: (err: Error) => void; timer: NodeJS.Timeout; awaitRotation?: boolean }>()
   private readonly pendingDeletions = new Map<string, { resolve: () => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>()
 
   constructor(options: SignalingClientOptions) {
@@ -363,7 +363,7 @@ export class SignalingClient {
     return promise
   }
 
-  async removeMember(groupId: string, targetPeerId: string, ownerSecret: string): Promise<void> {
+  async removeMember(groupId: string, targetPeerId: string, ownerSecret: string, rotateInvite = false): Promise<void> {
     if (this.isDisposed) throw new Error('Signaling client is disposed')
     if (!this.isConnectedAndRegistered()) {
       throw new Error('Not connected to signaling server')
@@ -380,16 +380,21 @@ export class SignalingClient {
     const { promise, resolve, reject } = Promise.withResolvers<void>()
     const timer = setTimeout(() => {
       this.pendingRemovals.delete(key)
-      // Resolve after timeout to remain robust
-      resolve()
-    }, 2000)
-    this.pendingRemovals.set(key, { resolve, reject, timer })
+      if (rotateInvite) {
+        reject(new Error(`Timeout (10s) waiting to remove member and rotate invite for group "${groupId}"`))
+      } else {
+        // Resolve after timeout to remain robust
+        resolve()
+      }
+    }, rotateInvite ? 10000 : 2000)
+    this.pendingRemovals.set(key, { resolve, reject, timer, awaitRotation: rotateInvite })
     this.enqueue({
       v: 2,
       type: 'remove-member',
       groupId,
       targetPeerId,
-      ownerSecret
+      ownerSecret,
+      ...(rotateInvite ? { rotateInvite: true } : {})
     })
 
     return promise
@@ -729,7 +734,7 @@ export class SignalingClient {
 
         // Check if any pending removal was satisfied by this roster update
         for (const [key, rem] of this.pendingRemovals.entries()) {
-          if (key.startsWith(`${msg.groupId}:`)) {
+          if (key.startsWith(`${msg.groupId}:`) && !rem.awaitRotation) {
             const targetPeerId = key.slice(`${msg.groupId}:`.length)
             if (!msg.peers.some((p) => p.peerId === targetPeerId)) {
               clearTimeout(rem.timer)
@@ -754,6 +759,14 @@ export class SignalingClient {
           clearTimeout(pendingRot.timer)
           this.pendingRotations.delete(msg.groupId)
           pendingRot.resolve(msg.inviteCode)
+        }
+
+        for (const [key, rem] of this.pendingRemovals.entries()) {
+          if (key.startsWith(`${msg.groupId}:`) && rem.awaitRotation) {
+            clearTimeout(rem.timer)
+            this.pendingRemovals.delete(key)
+            rem.resolve()
+          }
         }
 
         this.callbacks.onInviteRotated?.(msg.groupId, msg.inviteCode)

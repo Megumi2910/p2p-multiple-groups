@@ -252,7 +252,7 @@ export interface P2pMultipleGroupsP2pApi {
   resumeGroup(groupKey: GroupKey): Promise<ActionResult>
   leaveGroup(groupKey: GroupKey): Promise<ActionResult>
   rotateGroupInvite(groupKey: GroupKey): Promise<ActionResult>
-  removeGroupMember(groupKey: GroupKey, targetPeerId: string): Promise<ActionResult>
+  removeGroupMember(groupKey: GroupKey, targetPeerId: string, rotateInvite?: boolean): Promise<ActionResult>
   deleteGroup(groupKey: GroupKey): Promise<ActionResult>
   setGroupAutoJoin(groupKey: GroupKey, autoJoin: boolean): Promise<ActionResult>
   setGroupEligibility(groupKey: GroupKey, eligible: boolean): Promise<ActionResult>
@@ -582,4 +582,22 @@ export function validateJoinGroupOptions(
       autoJoin: typeof record.autoJoin === 'boolean' ? record.autoJoin : true
     }
   }
+}
+
+export const DEFAULT_SIGNALING_URL = 'wss://kazaa.onrender.com/signal'
+
+export function resolveDefaultSignalingUrl(
+  explicitUrl?: string,
+  envUrl?: string
+): string {
+  if (typeof explicitUrl === 'string' && explicitUrl.trim().length > 0) {
+    return explicitUrl.trim()
+  }
+  if (typeof envUrl === 'string' && envUrl.trim().length > 0) {
+    const check = validateSignalingUrl(envUrl.trim())
+    if (check.valid) {
+      return check.url
+    }
+  }
+  return DEFAULT_SIGNALING_URL
 }

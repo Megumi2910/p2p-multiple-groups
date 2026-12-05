@@ -18,7 +18,7 @@ function main(): void {
     .then((server) => {
       const groupCount = options.groups?.length || 0
       console.log(
-        `[signaling] Server listening at ${server.address.host}:${server.address.port} (${groupCount} configured group${groupCount === 1 ? '' : 's'})`
+        `[signaling] Server listening at ${server.address.host}:${server.address.port} (${groupCount} pre-seeded group${groupCount === 1 ? '' : 's'}, storage=${server.storageMode})`
       )
 
       let stopping = false

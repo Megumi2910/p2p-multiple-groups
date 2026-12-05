@@ -545,4 +545,198 @@ describe('Simultaneous Multi-Group P2P Mesh', () => {
       }
     }
   })
+
+  it('allows non-owner peers to rejoin, elect supernode, auto-browse, and transfer files after server restart (SQLite DB) and enforces Remove & Rotate', async () => {
+    const tempDirs: string[] = []
+    const dbDir = await mkdtemp(join(tmpdir(), 'p2p-persistent-e2e-'))
+    tempDirs.push(dbDir)
+    const sqlitePath = join(dbDir, 'signaling.sqlite')
+
+    let server = await createSignalingServer({
+      host: '127.0.0.1',
+      port: 0,
+      groups: [],
+      sqlitePath,
+      emptyGroupTtlMs: 100
+    })
+
+    const serverPort = server.address.port
+    const signalUrl = `ws://127.0.0.1:${serverPort}/signal`
+    let owner: PeerEngine | null = null
+    let peerB: PeerEngine | null = null
+    let peerC: PeerEngine | null = null
+
+    try {
+      const dirOwner = await mkdtemp(join(tmpdir(), 'db-owner-'))
+      const dirB = await mkdtemp(join(tmpdir(), 'db-peer-b-'))
+      const dirC = await mkdtemp(join(tmpdir(), 'db-peer-c-'))
+      const shareDir = await mkdtemp(join(tmpdir(), 'db-share-'))
+      const dlDir = await mkdtemp(join(tmpdir(), 'db-dl-'))
+      tempDirs.push(dirOwner, dirB, dirC, shareDir, dlDir)
+
+      const ownerKeychainMap = new Map<string, string>()
+      const ownerKeychain = {
+        isEncryptionAvailable: () => true,
+        getCredential: async (k: string) => ownerKeychainMap.get(k) ?? null,
+        setCredential: async (k: string, v: string) => {
+          ownerKeychainMap.set(k, v)
+          return 'stored' as const
+        },
+        deleteCredential: async (k: string) => {
+          ownerKeychainMap.delete(k)
+        },
+        clear: async () => {
+          ownerKeychainMap.clear()
+        }
+      }
+
+      owner = await createPeerEngine({
+        dataDirectory: dirOwner,
+        defaultSignalingUrl: signalUrl,
+        credentialStore: ownerKeychain
+      })
+      const created = await owner.createGroup({
+        groupId: 'persistent-lab',
+        displayName: 'OwnerAlice',
+        supernodeEligible: true,
+        rememberInvitation: true
+      })
+      assert.equal(created.ok, true)
+      const inviteCode = owner.getState().groups[0]?.inviteCode!
+      assert.ok(inviteCode)
+
+      // Owner goes completely offline AND Signaling Server restarts from scratch
+      await owner.dispose()
+      owner = null
+      await server.close()
+
+      server = await createSignalingServer({
+        host: '127.0.0.1',
+        port: serverPort,
+        groups: [],
+        sqlitePath,
+        emptyGroupTtlMs: 100
+      })
+
+      // Non-owner Peers B (supernode-eligible) and C join while Owner is offline
+      peerB = await createPeerEngine({ dataDirectory: dirB, defaultSignalingUrl: signalUrl })
+      peerC = await createPeerEngine({ dataDirectory: dirC, defaultSignalingUrl: signalUrl })
+
+      const joinB = await peerB.joinGroup({
+        inviteCode,
+        signalingUrl: signalUrl,
+        displayName: 'MemberBob',
+        supernodeEligible: true,
+        rememberInvitation: true
+      })
+      const joinC = await peerC.joinGroup({
+        inviteCode,
+        signalingUrl: signalUrl,
+        displayName: 'MemberCharlie',
+        supernodeEligible: false,
+        rememberInvitation: true
+      })
+      assert.equal(joinB.ok, true)
+      assert.equal(joinC.ok, true)
+
+      const groupKey = makeGroupKey(signalUrl, 'persistent-lab')
+      await Promise.all([
+        waitForEngineState(
+          peerB,
+          (s) => s.groups[0]?.network.members.length === 2 && s.groups[0]?.network.role === 'supernode',
+          20000,
+          undefined,
+          'peerB-supernode'
+        ),
+        waitForEngineState(
+          peerC,
+          (s) =>
+            s.groups[0]?.network.members.length === 2 &&
+            Boolean(s.groups[0]?.network.primaryPeerId) &&
+            s.groups[0]?.network.links.some((l) => l.peerId === s.groups[0]?.network.primaryPeerId && l.state === 'open'),
+          20000,
+          undefined,
+          'peerC-connected-to-supernode'
+        )
+      ])
+
+      // Peer B shares a file; Peer C discovers it via browse-all ('') and downloads it without Owner ever coming online
+      const samplePayload = Buffer.from('Persistent DB enables owner-independent peer collaboration!', 'utf-8')
+      const sharedPath = join(shareDir, 'lab-notes.txt')
+      await writeFile(sharedPath, samplePayload)
+      await peerB.addFiles(groupKey, [sharedPath])
+      await waitForEngineState(
+        peerB,
+        (s) => s.library.files.some((f) => f.name === 'lab-notes.txt' && f.status === 'shared'),
+        15000,
+        undefined,
+        'peerB-file-shared'
+      )
+
+      const browseDone = waitForEngineState(
+        peerC,
+        (s) =>
+          s.groups[0]?.search.status === 'complete' &&
+          s.groups[0]?.search.results.some((r) => r.file.name === 'lab-notes.txt'),
+        20000,
+        undefined,
+        'peerC-browse-all'
+      )
+      const browseRes = await peerC.search(groupKey, '')
+      assert.equal(browseRes.ok, true)
+      await browseDone
+
+      const found = peerC.getState().groups[0]?.search.results.find((r) => r.file.name === 'lab-notes.txt')!
+      assert.ok(found)
+      const outPath = join(dlDir, 'lab-notes.txt')
+      const dlDone = waitForEngineState(
+        peerC,
+        (s) => s.transfers.some((t) => t.fileName === 'lab-notes.txt' && t.state === 'completed'),
+        25000,
+        undefined,
+        'peerC-download-completed'
+      )
+      const dlRes = await peerC.download(groupKey, found.resultId, outPath)
+      assert.equal(dlRes.ok, true)
+      await dlDone
+      assert.deepEqual(await readFile(outPath), samplePayload)
+
+      // Owner comes back online (with persisted OS Keychain credentials) and executes atomic Remove & Rotate on Peer C
+      owner = await createPeerEngine({
+        dataDirectory: dirOwner,
+        defaultSignalingUrl: signalUrl,
+        credentialStore: ownerKeychain
+      })
+      await waitForEngineState(
+        owner,
+        (s) => s.groups[0]?.network.status === 'connected' && s.groups[0]?.network.members.length === 3,
+        20000,
+        undefined,
+        'owner-rejoined-3-members'
+      )
+
+      const peerCId = peerC.getState().identity.peerId
+      const rrRes = await owner.removeGroupMember(groupKey, peerCId, true)
+      assert.equal(rrRes.ok, true)
+
+      const rotatedCode = owner.getState().groups[0]?.inviteCode!
+      assert.notEqual(rotatedCode, inviteCode)
+
+      await waitForEngineState(peerB, (s) => s.groups[0]?.inviteCode === rotatedCode, 15000, undefined, 'peerB-got-rotated-code')
+      await waitForEngineState(peerC, (s) => s.groups[0]?.network.status === 'disconnected', 15000, undefined, 'peerC-kicked')
+
+      // Kicked Peer C trying to resume with old saved invite code must fail with AUTH_FAILED
+      const rejoinBlocked = await peerC.resumeGroup(groupKey)
+      assert.equal(rejoinBlocked.ok, false)
+      assert.equal(rejoinBlocked.code, 'AUTH_FAILED')
+    } finally {
+      if (owner) await owner.dispose()
+      if (peerB) await peerB.dispose()
+      if (peerC) await peerC.dispose()
+      await server.close()
+      for (const d of tempDirs) {
+        await rm(d, { recursive: true, force: true }).catch(() => {})
+      }
+    }
+  })
 })

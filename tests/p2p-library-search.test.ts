@@ -194,6 +194,12 @@ describe('SupernodeIndexManager & Search Routing', () => {
     // Unmatched search
     const noRes = index.search('pink floyd', 'origin-peer', randomUUID())
     assert.equal(noRes.entries.length, 0)
+
+    // Browse-all queries ('' and '*') return every shared file in the group
+    const browseEmpty = index.search('', 'origin-peer', randomUUID())
+    assert.equal(browseEmpty.entries.length, 2)
+    const browseStar = index.search('*', 'origin-peer', randomUUID())
+    assert.equal(browseStar.entries.length, 2)
   })
 
   it('tracks search results with deduplication and opaque result IDs', () => {
@@ -461,6 +467,24 @@ describe('End-to-End Search & Catalogue Propagation', () => {
       assert.ok(rockResults.length >= 1)
       assert.equal(rockResults[0].file.name, 'alpha-rock.mp3')
       assert.equal(rockResults[0].ownerName, 'P1')
+
+      // Browse-all query ('') returns files from BOTH distant peers across the two supernodes
+      const browseAllDone = waitForState(
+        p2,
+        (state) =>
+          state.groups[0]?.search.query === '' &&
+          state.groups[0]?.search.status === 'complete' &&
+          state.groups[0]?.search.results.some((r) => r.file.name === 'alpha-rock.mp3') &&
+          state.groups[0]?.search.results.some((r) => r.file.name === 'beta-jazz.mp3'),
+        25000,
+        undefined,
+        'p2-browse-all'
+      )
+      const browseRes = await p2.search(groupKey, '')
+      assert.equal(browseRes.ok, true)
+      await browseAllDone
+      const allResults = p2.getState().groups[0]?.search.results || []
+      assert.equal(allResults.length, 2)
     } finally {
       if (sn1) await sn1.dispose()
       if (sn2) await sn2.dispose()
@@ -795,6 +819,103 @@ describe('End-to-End Search & Catalogue Propagation', () => {
       if (sn2) await sn2.dispose()
       if (distantPeer) await distantPeer.dispose()
       if (requester) await requester.dispose()
+      await server.close()
+      for (const d of tempDirs) {
+        await rm(d, { recursive: true, force: true }).catch(() => {})
+      }
+    }
+  })
+
+  it('marks search status as partial when standby supernode fails to respond in time', async () => {
+    const groupId = `partial-search-${randomUUID().slice(0, 8)}`
+    const token = Buffer.alloc(32, 243).toString('base64url')
+
+    const server = await createSignalingServer({
+      host: '127.0.0.1',
+      port: 0,
+      groups: [{ groupId, token }]
+    })
+    const signalUrl = `ws://127.0.0.1:${server.address.port}/signal`
+    const groupKey = makeGroupKey(signalUrl, groupId)
+    const tempDirs: string[] = []
+
+    // Transport on SN1 that swallows search-forward so SN2 never replies
+    class DropForwardTransport extends TransportManager {
+      sendControl(grpId: string, targetPeerId: string, message: OverlayControlMessageV2): boolean {
+        if (message.type === 'search-forward') {
+          return true // pretend sent so requester waits until searchTimeoutMs
+        }
+        return super.sendControl(grpId, targetPeerId, message)
+      }
+    }
+
+    const dirSn1 = await mkdtemp(join(tmpdir(), 'sn1-partial-'))
+    const dirSn2 = await mkdtemp(join(tmpdir(), 'sn2-partial-'))
+    tempDirs.push(dirSn1, dirSn2)
+
+    let sn1: PeerEngine | null = null
+    let sn2: PeerEngine | null = null
+
+    try {
+      sn1 = await createPeerEngine({
+        dataDirectory: dirSn1,
+        searchTimeoutMs: 200,
+        transportFactory: (_url, events) => new DropForwardTransport(events)
+      })
+      sn2 = await createPeerEngine({ dataDirectory: dirSn2 })
+
+      await sn1.joinGroup({
+        invitation: { version: 2, signalingUrl: signalUrl, groupId, token },
+        displayName: 'SN1',
+        supernodeEligible: true,
+        relayOnly: false,
+        rememberInvitation: false
+      })
+      await sn2.joinGroup({
+        invitation: { version: 2, signalingUrl: signalUrl, groupId, token },
+        displayName: 'SN2',
+        supernodeEligible: true,
+        relayOnly: false,
+        rememberInvitation: false
+      })
+
+      await Promise.all([
+        waitForState(sn1, (s) => (s.groups[0]?.network.members.length || 0) === 2, 25000, undefined, 'sn1-2-members'),
+        waitForState(sn2, (s) => (s.groups[0]?.network.members.length || 0) === 2, 25000, undefined, 'sn2-2-members')
+      ])
+
+      const shareDir = await mkdtemp(join(tmpdir(), 'sn1-partial-share-'))
+      tempDirs.push(shareDir)
+      const localFile = join(shareDir, 'primary-only-file.txt')
+      await writeFile(localFile, 'Primary supernode file content', 'utf-8')
+      const ackP = waitForState(
+        sn1,
+        (s) => s.library.files.some((f) => f.name === 'primary-only-file.txt' && f.status === 'shared'),
+        15000,
+        undefined,
+        'sn1-file-shared'
+      )
+      await sn1.addFiles(groupKey, [localFile])
+      await ackP
+
+      const partialDone = waitForState(
+        sn1,
+        (s) => s.groups[0]?.search.status === 'partial',
+        5000,
+        undefined,
+        'sn1-search-partial'
+      )
+      const res = await sn1.search(groupKey, '')
+      assert.equal(res.ok, true)
+      await partialDone
+
+      const searchState = sn1.getState().groups[0]?.search
+      assert.equal(searchState?.status, 'partial')
+      assert.ok(searchState?.message?.toLowerCase().includes('partial'))
+      assert.ok(searchState?.results.some((r) => r.file.name === 'primary-only-file.txt'))
+    } finally {
+      if (sn1) await sn1.dispose()
+      if (sn2) await sn2.dispose()
       await server.close()
       for (const d of tempDirs) {
         await rm(d, { recursive: true, force: true }).catch(() => {})

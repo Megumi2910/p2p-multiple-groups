@@ -15,6 +15,15 @@ import {
   validateGroupId,
   validateInviteCode
 } from '../../src/shared/p2p.ts'
+import {
+  createGroupRegistryStore,
+  hashOwnerSecret,
+  hashToken,
+  verifyOwnerSecret,
+  type GroupRegistryStore,
+  type GroupStoreMode,
+  type PersistedDynamicGroup
+} from './group-store.ts'
 
 export interface SignalingGroupConfig {
   groupId: string
@@ -31,6 +40,10 @@ export interface SignalingOptions {
   emptyGroupTtlMs?: number
   pongTimeoutMs?: number
   duplicateProbeTimeoutMs?: number
+  databaseUrl?: string
+  sqlitePath?: string
+  dbEncryptionKey?: string
+  groupStore?: GroupRegistryStore
   turnHost?: string
   turnSecret?: string
   stunUrl?: string
@@ -41,6 +54,7 @@ export interface SignalingOptions {
 
 export interface SignalingServerInstance {
   address: { host: string; port: number }
+  readonly storageMode: GroupStoreMode
   close(): Promise<void>
 }
 
@@ -61,6 +75,7 @@ interface SocketSession {
   joinedGroupIds: Set<string>
   upgradeGroupId: string
   isRegistering?: boolean
+  messageQueue: Promise<void>
 }
 
 interface GroupMember {
@@ -78,7 +93,7 @@ interface GroupRuntimeState {
   token: string
   tokenBuffer: Buffer
   ownerPeerId: string | null
-  ownerSecretBuffer: Buffer | null
+  ownerSecretHash: string | null
   isDynamic: boolean
   emptySince: number | null
   epoch: string
@@ -127,8 +142,19 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
     }
   }
 
-  // Group runtime map
+  // Initialize persistent or in-memory group registry store
+  const ownsGroupStore = !options.groupStore
+  const groupStore: GroupRegistryStore =
+    options.groupStore ??
+    (await createGroupRegistryStore({
+      databaseUrl: options.databaseUrl,
+      sqlitePath: options.sqlitePath,
+      dbEncryptionKey: options.dbEncryptionKey
+    }))
+
+  // Group runtime map (RAM presence state)
   const groupMap = new Map<string, GroupRuntimeState>()
+  const pendingGroupLoads = new Map<string, Promise<GroupRuntimeState | null>>()
   const DEFAULT_EMPTY_GROUP_TTL_MS = 5 * 60 * 1000
   const emptyGroupTtlMs =
     options.emptyGroupTtlMs !== undefined && Number.isFinite(options.emptyGroupTtlMs)
@@ -147,13 +173,13 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
 
   for (const g of groupDefinitions) {
     const tokenBuffer = Buffer.from(g.token, 'utf-8')
-    const ownerSecretBuffer = g.ownerSecret ? Buffer.from(g.ownerSecret, 'utf-8') : null
+    const ownerSecretHash = g.ownerSecret ? hashOwnerSecret(g.ownerSecret) : null
     groupMap.set(g.groupId, {
       groupId: g.groupId,
       token: g.token,
       tokenBuffer,
       ownerPeerId: g.ownerPeerId ?? null,
-      ownerSecretBuffer,
+      ownerSecretHash,
       isDynamic: false,
       emptySince: null,
       epoch: randomUUID(),
@@ -161,6 +187,77 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
       nextJoinOrder: 1,
       members: new Map()
     })
+  }
+
+  function hydrateDynamicGroup(record: PersistedDynamicGroup): GroupRuntimeState {
+    const existing = groupMap.get(record.groupId)
+    if (existing) return existing
+    const state: GroupRuntimeState = {
+      groupId: record.groupId,
+      token: record.token,
+      tokenBuffer: Buffer.from(record.token, 'utf-8'),
+      ownerPeerId: record.ownerPeerId,
+      ownerSecretHash: record.ownerSecretHash,
+      isDynamic: true,
+      emptySince: null,
+      epoch: randomUUID(),
+      revision: 1,
+      nextJoinOrder: 1,
+      members: new Map()
+    }
+    groupMap.set(record.groupId, state)
+    return state
+  }
+
+  async function loadGroupIntoRamById(groupId: string): Promise<GroupRuntimeState | null> {
+    const inRam = groupMap.get(groupId)
+    if (inRam) return inRam
+    if (!groupStore.isPersistent) return null
+
+    const loadKey = `id:${groupId}`
+    const inFlight = pendingGroupLoads.get(loadKey)
+    if (inFlight) return inFlight
+
+    const promise = (async (): Promise<GroupRuntimeState | null> => {
+      try {
+        const record = await groupStore.getByGroupId(groupId)
+        if (!record) return null
+        return hydrateDynamicGroup(record)
+      } finally {
+        pendingGroupLoads.delete(loadKey)
+      }
+    })()
+
+    pendingGroupLoads.set(loadKey, promise)
+    return promise
+  }
+
+  async function loadGroupIntoRamByToken(token: string): Promise<GroupRuntimeState | null> {
+    const providedBuffer = Buffer.from(token, 'utf-8')
+    for (const g of groupMap.values()) {
+      if (safeTimingEqual(providedBuffer, g.tokenBuffer)) {
+        return g
+      }
+    }
+    if (!groupStore.isPersistent) return null
+
+    const tokenHash = hashToken(token)
+    const loadKey = `tok:${tokenHash}`
+    const inFlight = pendingGroupLoads.get(loadKey)
+    if (inFlight) return inFlight
+
+    const promise = (async (): Promise<GroupRuntimeState | null> => {
+      try {
+        const record = await groupStore.getByTokenHash(tokenHash)
+        if (!record) return null
+        return hydrateDynamicGroup(record)
+      } finally {
+        pendingGroupLoads.delete(loadKey)
+      }
+    })()
+
+    pendingGroupLoads.set(loadKey, promise)
+    return promise
   }
 
   function updateGroupEmptyState(group: GroupRuntimeState): void {
@@ -183,7 +280,12 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
         group.emptySince !== null &&
         now - group.emptySince >= emptyGroupTtlMs
       ) {
+        // Evict idle runtime state from RAM. Persistent DB records remain intact
+        // so members can rejoin later without waiting for the owner.
         groupMap.delete(groupId)
+        if (!groupStore.isPersistent) {
+          void groupStore.deleteGroup(groupId).catch(() => {})
+        }
       }
     }
   }
@@ -193,7 +295,7 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
   const sockets = new Set<WebSocket>()
   let isClosing = false
 
-  function generateUniqueInviteCode(): string {
+  async function generateUniqueInviteCode(): Promise<string> {
     for (let attempt = 0; attempt < 100; attempt++) {
       const code = randomBytes(16).toString('base64url') // 22 chars
       let exists = false
@@ -203,7 +305,12 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
           break
         }
       }
-      if (!exists) return code
+      if (exists) continue
+      if (groupStore.isPersistent) {
+        const existingInDb = await groupStore.getByTokenHash(hashToken(code))
+        if (existingInDb) continue
+      }
+      return code
     }
     throw new Error('Failed to generate unique invite code')
   }
@@ -483,7 +590,7 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
       for (const group of groupMap.values()) {
         if (
           safeTimingEqual(providedBuffer, group.tokenBuffer) ||
-          (group.ownerSecretBuffer && safeTimingEqual(providedBuffer, group.ownerSecretBuffer))
+          (group.ownerSecretHash && verifyOwnerSecret(providedToken, group.ownerSecretHash))
         ) {
           matchedGroupId = group.groupId
           break
@@ -526,7 +633,8 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
       tokens: 40,
       lastTokenUpdate: nowInit,
       joinedGroupIds: new Set(),
-      upgradeGroupId
+      upgradeGroupId,
+      messageQueue: Promise.resolve()
     }
     socketSessions.set(ws, session)
 
@@ -577,14 +685,28 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
         const nowMsg = Date.now()
         session.lastPong = nowMsg
         session.lastAppActivity = nowMsg
-        handleClientMessageV2(session, parsed)
+        session.messageQueue = session.messageQueue
+          .then(async () => {
+            if (isClosing || ws.readyState !== WebSocket.OPEN) return
+            await handleClientMessageV2(session, parsed)
+          })
+          .catch((err: unknown) => {
+            if (!isClosing && ws.readyState === WebSocket.OPEN) {
+              sendToWs(ws, {
+                v: 2,
+                type: 'error',
+                code: 'INTERNAL_ERROR',
+                message: err instanceof Error ? err.message : 'Internal server error'
+              })
+            }
+          })
         return
       }
 
       ws.close(1008, 'Invalid message format')
     })
 
-    function handleClientMessageV2(sess: SocketSession, msg: ClientSignalingMessageV2): void {
+    async function handleClientMessageV2(sess: SocketSession, msg: ClientSignalingMessageV2): Promise<void> {
       if (!sess.peerId) {
         if (sess.isRegistering) {
           return
@@ -638,38 +760,37 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
           // Probe existing socket with a live WebSocket ping to distinguish a genuine active
           // duplicate session from a half-open zombie socket left behind by a network switch.
           sess.isRegistering = true
-          void probeSocketAlive(existingWs, duplicateProbeTimeoutMs).then((alive) => {
-            sess.isRegistering = false
-            if (isClosing || ws.readyState !== WebSocket.OPEN) {
-              return
-            }
-            if (alive) {
-              sendToWs(ws, {
-                v: 2,
-                type: 'error',
-                code: 'DUPLICATE_PEER_ID',
-                message: 'Peer ID is already active on this endpoint'
-              })
-              ws.close(1008, 'Duplicate peer ID')
-              return
-            }
+          const alive = await probeSocketAlive(existingWs, duplicateProbeTimeoutMs)
+          sess.isRegistering = false
+          if (isClosing || ws.readyState !== WebSocket.OPEN) {
+            return
+          }
+          if (alive) {
+            sendToWs(ws, {
+              v: 2,
+              type: 'error',
+              code: 'DUPLICATE_PEER_ID',
+              message: 'Peer ID is already active on this endpoint'
+            })
+            ws.close(1008, 'Duplicate peer ID')
+            return
+          }
 
-            const currentActive = activeSocketsByPeerId.get(msg.peerId)
-            if (currentActive === existingWs) {
-              evictDeadSocket(existingWs, msg.peerId)
-            } else if (currentActive && currentActive !== ws) {
-              sendToWs(ws, {
-                v: 2,
-                type: 'error',
-                code: 'DUPLICATE_PEER_ID',
-                message: 'Peer ID is already active on this endpoint'
-              })
-              ws.close(1008, 'Duplicate peer ID')
-              return
-            }
+          const currentActive = activeSocketsByPeerId.get(msg.peerId)
+          if (currentActive === existingWs) {
+            evictDeadSocket(existingWs, msg.peerId)
+          } else if (currentActive && currentActive !== ws) {
+            sendToWs(ws, {
+              v: 2,
+              type: 'error',
+              code: 'DUPLICATE_PEER_ID',
+              message: 'Peer ID is already active on this endpoint'
+            })
+            ws.close(1008, 'Duplicate peer ID')
+            return
+          }
 
-            completeRegistration(msg.peerId, nameCheck.value)
-          })
+          completeRegistration(msg.peerId, nameCheck.value)
           return
         }
 
@@ -730,16 +851,74 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
             return
           }
 
-          const inviteCode = generateUniqueInviteCode()
-          const tokenBuffer = Buffer.from(inviteCode, 'utf-8')
-          const ownerSecretBuffer = Buffer.from(msg.ownerSecret, 'utf-8')
+          const ownerSecretHash = hashOwnerSecret(msg.ownerSecret)
+          const nowIso = new Date().toISOString()
+          let inviteCode = ''
+          let createdInStore = false
 
+          for (let attempt = 0; attempt < 5; attempt++) {
+            inviteCode = await generateUniqueInviteCode()
+            const res = await groupStore.createGroup({
+              groupId: msg.groupId,
+              token: inviteCode,
+              tokenHash: hashToken(inviteCode),
+              ownerPeerId: peerId,
+              ownerSecretHash,
+              createdAt: nowIso,
+              updatedAt: nowIso
+            })
+            if (res === 'created') {
+              createdInStore = true
+              break
+            }
+            if (res === 'group_exists') {
+              sendToWs(ws, {
+                v: 2,
+                type: 'error',
+                groupId: msg.groupId,
+                code: 'GROUP_EXISTS',
+                message: 'Group ID already exists'
+              })
+              return
+            }
+          }
+
+          if (!createdInStore) {
+            sendToWs(ws, {
+              v: 2,
+              type: 'error',
+              groupId: msg.groupId,
+              code: 'INTERNAL_ERROR',
+              message: 'Failed to allocate unique invite code'
+            })
+            return
+          }
+
+          if (isClosing || ws.readyState !== WebSocket.OPEN) {
+            if (!groupStore.isPersistent) {
+              await groupStore.deleteGroup(msg.groupId).catch(() => {})
+            }
+            return
+          }
+
+          if (groupMap.has(msg.groupId)) {
+            sendToWs(ws, {
+              v: 2,
+              type: 'error',
+              groupId: msg.groupId,
+              code: 'GROUP_EXISTS',
+              message: 'Group ID already exists'
+            })
+            return
+          }
+
+          const tokenBuffer = Buffer.from(inviteCode, 'utf-8')
           const newGroup: GroupRuntimeState = {
             groupId: msg.groupId,
             token: inviteCode,
             tokenBuffer,
             ownerPeerId: peerId,
-            ownerSecretBuffer,
+            ownerSecretHash,
             isDynamic: true,
             emptySince: null,
             epoch: randomUUID(),
@@ -795,10 +974,14 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
           }
 
           if (msg.groupId && msg.groupId.length > 0) {
-            group = groupMap.get(msg.groupId)
+            group = groupMap.get(msg.groupId) ?? (await loadGroupIntoRamById(msg.groupId)) ?? undefined
+            if (isClosing || ws.readyState !== WebSocket.OPEN) return
+
             if (!group) {
-              // Check if owner is auto-reseeding the group across server restart
+              // In pure in-memory mode (no persistent DB), allow owner to auto-reseed across server restart.
+              // When persistent DB is enabled, DB is the sole source of truth so deleted groups never resurrect.
               if (
+                !groupStore.isPersistent &&
                 msg.ownerSecret &&
                 validateGroupId(msg.groupId).valid &&
                 validateInviteCode(msg.token).valid &&
@@ -812,12 +995,13 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
                   }
                 }
                 if (!tokenCollision) {
+                  const reseededOwnerHash = hashOwnerSecret(msg.ownerSecret)
                   group = {
                     groupId: msg.groupId,
                     token: msg.token,
                     tokenBuffer: Buffer.from(msg.token, 'utf-8'),
                     ownerPeerId: peerId,
-                    ownerSecretBuffer: Buffer.from(msg.ownerSecret, 'utf-8'),
+                    ownerSecretHash: reseededOwnerHash,
                     isDynamic: true,
                     emptySince: null,
                     epoch: randomUUID(),
@@ -826,6 +1010,16 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
                     members: new Map()
                   }
                   groupMap.set(msg.groupId, group)
+                  const nowIso = new Date().toISOString()
+                  await groupStore.createGroup({
+                    groupId: msg.groupId,
+                    token: msg.token,
+                    tokenHash: hashToken(msg.token),
+                    ownerPeerId: peerId,
+                    ownerSecretHash: reseededOwnerHash,
+                    createdAt: nowIso,
+                    updatedAt: nowIso
+                  })
                 } else {
                   sendToWs(ws, {
                     v: 2,
@@ -854,8 +1048,8 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
             const tokenMatch = safeTimingEqual(providedTokenBuffer, group.tokenBuffer)
             const ownerMatch = Boolean(
               msg.ownerSecret &&
-                group.ownerSecretBuffer &&
-                safeTimingEqual(Buffer.from(msg.ownerSecret, 'utf-8'), group.ownerSecretBuffer)
+                group.ownerSecretHash &&
+                verifyOwnerSecret(msg.ownerSecret, group.ownerSecretHash)
             )
 
             if (!tokenMatch && !ownerMatch) {
@@ -869,13 +1063,9 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
               return
             }
           } else {
-            // Code-only join: find group matching tokenBuffer
-            for (const g of groupMap.values()) {
-              if (safeTimingEqual(providedTokenBuffer, g.tokenBuffer)) {
-                group = g
-                break
-              }
-            }
+            // Code-only join: check RAM first, then persistent DB by tokenHash (O(1) UNIQUE lookup)
+            group = (await loadGroupIntoRamByToken(msg.token)) ?? undefined
+            if (isClosing || ws.readyState !== WebSocket.OPEN) return
 
             if (!group) {
               sendToWs(ws, {
@@ -918,10 +1108,27 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
           // If owner joins with ownerSecret, update ownerPeerId once capacity verified
           if (
             msg.ownerSecret &&
-            group.ownerSecretBuffer &&
-            safeTimingEqual(Buffer.from(msg.ownerSecret, 'utf-8'), group.ownerSecretBuffer)
+            group.ownerSecretHash &&
+            verifyOwnerSecret(msg.ownerSecret, group.ownerSecretHash)
           ) {
-            group.ownerPeerId = peerId
+            if (group.ownerPeerId !== peerId) {
+              group.ownerPeerId = peerId
+              if (group.isDynamic && groupStore.isPersistent) {
+                await groupStore.updateOwnerPeerId(group.groupId, peerId, new Date().toISOString())
+                if (isClosing || ws.readyState !== WebSocket.OPEN) return
+              }
+            }
+          }
+
+          if (group.members.size >= 16) {
+            sendToWs(ws, {
+              v: 2,
+              type: 'error',
+              groupId: msg.groupId,
+              code: 'GROUP_FULL',
+              message: 'Group capacity reached (16 peers max)'
+            })
+            return
           }
 
           const membershipId = randomUUID()
@@ -972,8 +1179,8 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
 
           if (
             group.ownerPeerId !== peerId ||
-            !group.ownerSecretBuffer ||
-            !safeTimingEqual(Buffer.from(msg.ownerSecret, 'utf-8'), group.ownerSecretBuffer)
+            !group.ownerSecretHash ||
+            !verifyOwnerSecret(msg.ownerSecret, group.ownerSecretHash)
           ) {
             sendToWs(ws, {
               v: 2,
@@ -985,7 +1192,34 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
             return
           }
 
-          const newCode = generateUniqueInviteCode()
+          let newCode = ''
+          let persistedOk = !group.isDynamic
+          for (let attempt = 0; attempt < 5; attempt++) {
+            newCode = await generateUniqueInviteCode()
+            if (!group.isDynamic) break
+            const updated = await groupStore.updateToken(
+              group.groupId,
+              newCode,
+              hashToken(newCode),
+              new Date().toISOString()
+            )
+            if (updated) {
+              persistedOk = true
+              break
+            }
+          }
+          if (!persistedOk) {
+            sendToWs(ws, {
+              v: 2,
+              type: 'error',
+              groupId: msg.groupId,
+              code: 'INTERNAL_ERROR',
+              message: 'Failed to persist rotated invite code'
+            })
+            return
+          }
+          if (isClosing || !groupMap.has(group.groupId)) return
+
           group.token = newCode
           group.tokenBuffer = Buffer.from(newCode, 'utf-8')
 
@@ -1019,8 +1253,8 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
 
           if (
             group.ownerPeerId !== peerId ||
-            !group.ownerSecretBuffer ||
-            !safeTimingEqual(Buffer.from(msg.ownerSecret, 'utf-8'), group.ownerSecretBuffer) ||
+            !group.ownerSecretHash ||
+            !verifyOwnerSecret(msg.ownerSecret, group.ownerSecretHash) ||
             msg.targetPeerId === peerId
           ) {
             sendToWs(ws, {
@@ -1050,6 +1284,52 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
             group.revision++
             broadcastGroupRosterV2(group)
           }
+
+          if (msg.rotateInvite) {
+            let newCode = ''
+            let persistedOk = !group.isDynamic
+            for (let attempt = 0; attempt < 5; attempt++) {
+              newCode = await generateUniqueInviteCode()
+              if (!group.isDynamic) break
+              const updated = await groupStore.updateToken(
+                group.groupId,
+                newCode,
+                hashToken(newCode),
+                new Date().toISOString()
+              )
+              if (updated) {
+                persistedOk = true
+                break
+              }
+            }
+            if (!persistedOk) {
+              sendToWs(ws, {
+                v: 2,
+                type: 'error',
+                groupId: msg.groupId,
+                code: 'INTERNAL_ERROR',
+                message: 'Member removed, but failed to persist rotated invite code'
+              })
+              return
+            }
+            if (isClosing || !groupMap.has(group.groupId)) return
+
+            group.token = newCode
+            group.tokenBuffer = Buffer.from(newCode, 'utf-8')
+
+            const rotatedMsg: ServerSignalingMessageV2 = {
+              v: 2,
+              type: 'invite-rotated',
+              groupId: group.groupId,
+              inviteCode: newCode
+            }
+            const rotatedData = Buffer.from(JSON.stringify(rotatedMsg), 'utf-8')
+            for (const m of group.members.values()) {
+              if (m.ws.readyState === WebSocket.OPEN) {
+                m.ws.send(rotatedData)
+              }
+            }
+          }
           return
         }
 
@@ -1070,8 +1350,8 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
           if (
             !group.isDynamic ||
             group.ownerPeerId !== peerId ||
-            !group.ownerSecretBuffer ||
-            !safeTimingEqual(Buffer.from(msg.ownerSecret, 'utf-8'), group.ownerSecretBuffer)
+            !group.ownerSecretHash ||
+            !verifyOwnerSecret(msg.ownerSecret, group.ownerSecretHash)
           ) {
             sendToWs(ws, {
               v: 2,
@@ -1083,6 +1363,7 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
             return
           }
 
+          await groupStore.deleteGroup(group.groupId)
           groupMap.delete(group.groupId)
 
           for (const [memberPeerId, member] of group.members.entries()) {
@@ -1292,6 +1573,7 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
 
   return {
     address: { host: actualHost, port: actualPort },
+    storageMode: groupStore.mode,
     async close() {
       if (isClosing) return
       isClosing = true
@@ -1330,6 +1612,10 @@ export async function createSignalingServer(options: SignalingOptions): Promise<
         resolveHttp()
       })
       await httpPromise
+
+      if (ownsGroupStore) {
+        await groupStore.close()
+      }
     }
   }
 }

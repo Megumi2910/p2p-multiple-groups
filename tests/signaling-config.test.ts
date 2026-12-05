@@ -2,10 +2,14 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:net'
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { readFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { loadSignalingOptions } from '../services/signaling/config.ts'
+import { DEFAULT_SIGNALING_URL, resolveDefaultSignalingUrl } from '../src/shared/p2p.ts'
+import { getCandidateEnvPaths, loadRuntimeEnvFiles } from '../src/main/env-config.ts'
+import { createPeerEngine } from '../src/main/p2p/engine.ts'
 import type { ServerSignalingMessageV2 } from '../src/shared/p2p-wire.ts'
 import WebSocket from 'ws'
 
@@ -115,6 +119,59 @@ describe('Signaling Configuration & CLI Parser', () => {
     assert.throws(
       () => loadSignalingOptions({ ...baseEnv, P2P_MULTIPLE_GROUPS_TURN_URL: 'turns:turn.metered.ca:443' }),
       (err: Error) => err.message.includes('TURN_URL, TURN_USERNAME, and TURN_CREDENTIAL')
+    )
+  })
+
+  it('parses persistent PostgreSQL/SQLite store options and rejects conflicting or invalid values', () => {
+    const pgConfig = loadSignalingOptions({
+      P2P_MULTIPLE_GROUPS_DATABASE_URL: 'postgresql://user:pass@ep-demo.us-east-2.aws.neon.tech/neondb?sslmode=require',
+      P2P_MULTIPLE_GROUPS_DB_ENCRYPTION_KEY: 'a'.repeat(64)
+    })
+    assert.equal(
+      pgConfig.databaseUrl,
+      'postgresql://user:pass@ep-demo.us-east-2.aws.neon.tech/neondb?sslmode=require'
+    )
+    assert.equal(pgConfig.sqlitePath, undefined)
+    assert.equal(pgConfig.dbEncryptionKey, 'a'.repeat(64))
+
+    const fallbackPg = loadSignalingOptions({
+      DATABASE_URL: 'postgres://user:pass@127.0.0.1:5432/p2p'
+    })
+    assert.equal(fallbackPg.databaseUrl, 'postgres://user:pass@127.0.0.1:5432/p2p')
+
+    const sqliteConfig = loadSignalingOptions({
+      P2P_MULTIPLE_GROUPS_SQLITE_PATH: './data/signaling.sqlite'
+    })
+    assert.equal(sqliteConfig.sqlitePath, './data/signaling.sqlite')
+    assert.equal(sqliteConfig.databaseUrl, undefined)
+
+    // Reject both PostgreSQL and SQLite at once
+    assert.throws(
+      () =>
+        loadSignalingOptions({
+          P2P_MULTIPLE_GROUPS_DATABASE_URL: 'postgresql://user:pass@127.0.0.1:5432/p2p',
+          P2P_MULTIPLE_GROUPS_SQLITE_PATH: './data/signaling.sqlite'
+        }),
+      (err: Error) => err.message.includes('Cannot configure both PostgreSQL')
+    )
+
+    // Reject non-postgres protocol
+    assert.throws(
+      () =>
+        loadSignalingOptions({
+          P2P_MULTIPLE_GROUPS_DATABASE_URL: 'mysql://user:pass@127.0.0.1:3306/p2p'
+        }),
+      (err: Error) => err.message.includes('postgres: or postgresql:')
+    )
+
+    // Reject too-short encryption key
+    assert.throws(
+      () =>
+        loadSignalingOptions({
+          P2P_MULTIPLE_GROUPS_SQLITE_PATH: './data/signaling.sqlite',
+          P2P_MULTIPLE_GROUPS_DB_ENCRYPTION_KEY: 'too-short'
+        }),
+      (err: Error) => err.message.includes('P2P_MULTIPLE_GROUPS_DB_ENCRYPTION_KEY')
     )
   })
 
@@ -469,5 +526,108 @@ describe('Signaling Configuration & CLI Parser', () => {
     assert.equal(azureInviteRes.groupId, 'azure-beta')
     assert.equal(azureInviteRes.token, validToken2)
     assert.equal(azureInviteRes.signalingUrl, `ws://127.0.0.1:${azurePort}/signal`)
+  })
+})
+
+describe('Desktop Client .env Loading & Fallback Signaling URL', () => {
+  it('defines DEFAULT_SIGNALING_URL as wss://kazaa.onrender.com/signal', () => {
+    assert.equal(DEFAULT_SIGNALING_URL, 'wss://kazaa.onrender.com/signal')
+  })
+
+  it('resolves explicit, valid env, and fallback signaling URLs properly', () => {
+    assert.equal(
+      resolveDefaultSignalingUrl('ws://127.0.0.1:9999/signal', 'wss://env.example.com/signal'),
+      'ws://127.0.0.1:9999/signal'
+    )
+    assert.equal(
+      resolveDefaultSignalingUrl(undefined, '  wss://env.example.com/signal  '),
+      'wss://env.example.com/signal'
+    )
+    assert.equal(
+      resolveDefaultSignalingUrl(undefined, 'wss://env.example.com/signal/'),
+      'wss://kazaa.onrender.com/signal'
+    )
+    assert.equal(
+      resolveDefaultSignalingUrl(undefined, 'ws://127.0.0.1:8787/signal'),
+      'ws://127.0.0.1:8787/signal'
+    )
+    assert.equal(resolveDefaultSignalingUrl(undefined, undefined), 'wss://kazaa.onrender.com/signal')
+    assert.equal(resolveDefaultSignalingUrl(undefined, ''), 'wss://kazaa.onrender.com/signal')
+    assert.equal(resolveDefaultSignalingUrl(undefined, '   '), 'wss://kazaa.onrender.com/signal')
+    assert.equal(resolveDefaultSignalingUrl(undefined, 'http://bad'), 'wss://kazaa.onrender.com/signal')
+  })
+
+  it('discovers candidate .env paths and loads valid overrides without failing when absent', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'p2p-env-test-'))
+    const prevVal = process.env.P2P_MULTIPLE_GROUPS_PUBLIC_SIGNAL_URL
+    try {
+      const cwd = join(tempDir, 'work')
+      const portableDir = join(tempDir, 'portable')
+      const execPath = join(tempDir, 'app', 'p2p-multiple-groups.exe')
+
+      assert.deepEqual(
+        getCandidateEnvPaths({ isPackaged: false, cwd, execPath, portableExecutableDir: portableDir }),
+        [resolve(cwd, '.env')]
+      )
+
+      assert.deepEqual(
+        getCandidateEnvPaths({ isPackaged: true, cwd, execPath, portableExecutableDir: portableDir }),
+        [resolve(portableDir, '.env'), resolve(dirname(execPath), '.env'), resolve(cwd, '.env')]
+      )
+
+      // Deduplicates identical paths
+      assert.deepEqual(
+        getCandidateEnvPaths({ isPackaged: true, cwd: portableDir, execPath: join(portableDir, 'app.exe'), portableExecutableDir: portableDir }),
+        [resolve(portableDir, '.env')]
+      )
+
+      // Silently succeeds when no .env exists
+      assert.doesNotThrow(() => {
+        loadRuntimeEnvFiles({ isPackaged: false, cwd: tempDir })
+      })
+
+      // Loads P2P_MULTIPLE_GROUPS_PUBLIC_SIGNAL_URL from temporary .env when unset
+      delete process.env.P2P_MULTIPLE_GROUPS_PUBLIC_SIGNAL_URL
+      const envFilePath = join(tempDir, '.env')
+      await writeFile(envFilePath, 'P2P_MULTIPLE_GROUPS_PUBLIC_SIGNAL_URL=wss://temp-env.example.com/signal\n', 'utf-8')
+      loadRuntimeEnvFiles({ isPackaged: false, cwd: tempDir })
+      assert.equal(process.env.P2P_MULTIPLE_GROUPS_PUBLIC_SIGNAL_URL, 'wss://temp-env.example.com/signal')
+    } finally {
+      if (prevVal === undefined) {
+        delete process.env.P2P_MULTIPLE_GROUPS_PUBLIC_SIGNAL_URL
+      } else {
+        process.env.P2P_MULTIPLE_GROUPS_PUBLIC_SIGNAL_URL = prevVal
+      }
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {})
+    }
+  })
+
+  it('uses wss://kazaa.onrender.com/signal fallback and .env override in createPeerEngine', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'p2p-engine-env-'))
+    const prevVal = process.env.P2P_MULTIPLE_GROUPS_PUBLIC_SIGNAL_URL
+    try {
+      delete process.env.P2P_MULTIPLE_GROUPS_PUBLIC_SIGNAL_URL
+      const engineFallback = await createPeerEngine({ dataDirectory: dir })
+      try {
+        assert.equal(engineFallback.getState().defaultSignalingUrl, 'wss://kazaa.onrender.com/signal')
+      } finally {
+        await engineFallback.dispose()
+      }
+
+      process.env.P2P_MULTIPLE_GROUPS_PUBLIC_SIGNAL_URL = 'wss://custom-env.example.com/signal'
+      const engineEnv = await createPeerEngine({ dataDirectory: dir })
+      try {
+        assert.equal(engineEnv.getState().defaultSignalingUrl, 'wss://custom-env.example.com/signal')
+      } finally {
+        await engineEnv.dispose()
+      }
+    } finally {
+      if (prevVal === undefined) {
+        delete process.env.P2P_MULTIPLE_GROUPS_PUBLIC_SIGNAL_URL
+      } else {
+        process.env.P2P_MULTIPLE_GROUPS_PUBLIC_SIGNAL_URL = prevVal
+      }
+      await rm(dir, { recursive: true, force: true }).catch(() => {})
+    }
   })
 })

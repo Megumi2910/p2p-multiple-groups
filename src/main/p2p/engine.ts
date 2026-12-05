@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import {
   makeGroupKey,
+  resolveDefaultSignalingUrl,
   validateDisplayName,
   validateCreateGroupOptions,
   validateJoinGroupOptions,
@@ -62,6 +63,7 @@ export interface CreatePeerEngineOptions {
   defaultSignalingUrl?: string
   transportFactory?: (signalingUrl: string, events: TransportEvents) => TransportManager
   credentialStore?: CredentialStore
+  searchTimeoutMs?: number
 }
 
 export interface PeerEngine {
@@ -72,7 +74,7 @@ export interface PeerEngine {
   resumeGroup(groupKey: GroupKey): Promise<ActionResult>
   leaveGroup(groupKey: GroupKey): Promise<ActionResult>
   rotateGroupInvite(groupKey: GroupKey): Promise<ActionResult>
-  removeGroupMember(groupKey: GroupKey, targetPeerId: string): Promise<ActionResult>
+  removeGroupMember(groupKey: GroupKey, targetPeerId: string, rotateInvite?: boolean): Promise<ActionResult>
   deleteGroup(groupKey: GroupKey): Promise<ActionResult>
   setGroupAutoJoin(groupKey: GroupKey, autoJoin: boolean): Promise<ActionResult>
   setGroupEligibility(groupKey: GroupKey, eligible: boolean): Promise<ActionResult>
@@ -139,13 +141,18 @@ export async function createPeerEngine(
   const options: CreatePeerEngineOptions =
     typeof optsOrDir === 'string' ? { dataDirectory: optsOrDir } : optsOrDir
 
-  const defaultSignalingUrl =
-    options.defaultSignalingUrl ||
-    process.env.P2P_MULTIPLE_GROUPS_PUBLIC_SIGNAL_URL ||
-    'ws://127.0.0.1:8787/signal'
+  const defaultSignalingUrl = resolveDefaultSignalingUrl(
+    options.defaultSignalingUrl,
+    process.env.P2P_MULTIPLE_GROUPS_PUBLIC_SIGNAL_URL
+  )
 
   const store: MultiGroupPeerStore = await createMultiGroupPeerStore(options.dataDirectory)
   const persisted = store.get()
+
+  const searchTimeoutMs =
+    options.searchTimeoutMs !== undefined && Number.isFinite(options.searchTimeoutMs)
+      ? Math.max(50, Math.floor(options.searchTimeoutMs))
+      : 8000
 
   const library = new LibraryManager()
   let isDisposed = false
@@ -881,8 +888,27 @@ export async function createPeerEngine(
           const otherSupernode = runtime.activeElectedSupernodes.find(
             (id) => id !== store.get().peerId && id !== fromPeerId
           )
-          const hasForward = v2.ttl > 0 && Boolean(otherSupernode)
+          const shouldForward = v2.ttl > 0 && Boolean(otherSupernode)
           const transport = endpointTransports.get(signalingUrl)
+          let forwardSent = false
+          if (shouldForward && otherSupernode) {
+            forwardSent = Boolean(
+              transport?.sendControl(v2.groupId, otherSupernode, {
+                v: 2,
+                type: 'search-forward',
+                groupId: v2.groupId,
+                epoch: runtime.epoch || '',
+                revision: runtime.membershipRevision,
+                senderMembershipId: runtime.membershipId || '',
+                queryId: v2.queryId,
+                query: v2.query,
+                originPeerId: fromPeerId,
+                originMembershipId: v2.senderMembershipId,
+                ttl: 0
+              })
+            )
+          }
+          const isPartial = shouldForward && !forwardSent
           if (batches.length === 0) {
             transport?.sendControl(v2.groupId, fromPeerId, {
               v: 2,
@@ -897,11 +923,12 @@ export async function createPeerEngine(
               originPeerId: fromPeerId,
               originMembershipId: v2.senderMembershipId,
               entries: [],
-              done: !hasForward,
-              partial: false
+              done: !forwardSent,
+              partial: isPartial
             })
           } else {
             batches.forEach((batch, idx) => {
+              const isLast = idx === batches.length - 1
               transport?.sendControl(v2.groupId, fromPeerId, {
                 v: 2,
                 type: 'search-results',
@@ -919,25 +946,9 @@ export async function createPeerEngine(
                   ownerSessionId: b.ownerSessionId,
                   file: b.file
                 })),
-                done: idx === batches.length - 1 && !hasForward,
-                partial: false
+                done: isLast && !forwardSent,
+                partial: isLast && isPartial
               })
-            })
-          }
-
-          if (v2.ttl > 0 && otherSupernode) {
-            transport?.sendControl(v2.groupId, otherSupernode, {
-              v: 2,
-              type: 'search-forward',
-              groupId: v2.groupId,
-              epoch: runtime.epoch || '',
-              revision: runtime.membershipRevision,
-              senderMembershipId: runtime.membershipId || '',
-              queryId: v2.queryId,
-              query: v2.query,
-              originPeerId: fromPeerId,
-              originMembershipId: v2.senderMembershipId,
-              ttl: 0
             })
           }
         }
@@ -1009,7 +1020,13 @@ export async function createPeerEngine(
             if (v2.done) {
               clearTimeout(runtime.searchTimeoutTimer)
               runtime.searchTimeoutTimer = undefined
-              runtime.searchStatus = 'complete'
+              if (v2.partial) {
+                runtime.searchStatus = 'partial'
+                runtime.searchMessage = 'Showing partial results: standby supernode could not be reached.'
+              } else {
+                runtime.searchStatus = 'complete'
+                runtime.searchMessage = null
+              }
             }
 
             if (added || v2.done) {
@@ -1569,7 +1586,11 @@ export async function createPeerEngine(
       }
     },
 
-    removeGroupMember: async (groupKey: GroupKey, targetPeerId: string): Promise<ActionResult> => {
+    removeGroupMember: async (
+      groupKey: GroupKey,
+      targetPeerId: string,
+      rotateInvite = false
+    ): Promise<ActionResult> => {
       if (isDisposed) return { ok: false, code: 'DISCONNECTED', message: 'Engine is disposed' }
       const runtime = groups.get(groupKey)
       if (!runtime || !runtime.isJoined) {
@@ -1588,7 +1609,7 @@ export async function createPeerEngine(
       }
 
       try {
-        await client.removeMember(runtime.groupId, targetPeerId, ownerSecret)
+        await client.removeMember(runtime.groupId, targetPeerId, ownerSecret, rotateInvite)
         return { ok: true }
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err)
@@ -1792,8 +1813,8 @@ export async function createPeerEngine(
 
     search: async (groupKey: GroupKey, queryText: string): Promise<ActionResult> => {
       const trimmed = queryText.trim()
-      if (trimmed.length < 1 || trimmed.length > MAX_SEARCH_QUERY_LENGTH) {
-        return { ok: false, code: 'INVALID_INPUT', message: 'Query must be 1 to 120 characters' }
+      if (trimmed.length > MAX_SEARCH_QUERY_LENGTH) {
+        return { ok: false, code: 'INVALID_INPUT', message: 'Query must be at most 120 characters' }
       }
 
       const runtime = groups.get(groupKey)
@@ -1814,13 +1835,6 @@ export async function createPeerEngine(
 
       const transport = endpointTransports.get(runtime.signalingUrl)
       if (runtime.role === 'supernode') {
-        runtime.searchTimeoutTimer = setTimeout(() => {
-          if (runtime.searchStatus === 'searching' && runtime.searchQueryId === currentQueryId) {
-            runtime.searchStatus = 'complete'
-            publishState()
-          }
-        }, 8000)
-
         const localRes = runtime.supernodeIndex.search(trimmed, store.get().peerId, currentQueryId)
         runtime.searchResults.addBatch(currentQueryId, localRes.entries, (id) => {
           const m = runtime.members.find((x) => x.peerId === id)
@@ -1828,23 +1842,35 @@ export async function createPeerEngine(
         }, groupKey)
         const otherSupernode = runtime.activeElectedSupernodes.find((id) => id !== store.get().peerId)
         if (otherSupernode) {
-          transport?.sendControl(runtime.groupId, otherSupernode, {
-            v: 2,
-            type: 'search-forward',
-            groupId: runtime.groupId,
-            epoch: runtime.epoch || '',
-            revision: runtime.membershipRevision,
-            senderMembershipId: runtime.membershipId || '',
-            queryId: currentQueryId,
-            query: trimmed,
-            originPeerId: store.get().peerId,
-            originMembershipId: runtime.membershipId || '',
-            ttl: 0
-          })
+          const forwardSent = Boolean(
+            transport?.sendControl(runtime.groupId, otherSupernode, {
+              v: 2,
+              type: 'search-forward',
+              groupId: runtime.groupId,
+              epoch: runtime.epoch || '',
+              revision: runtime.membershipRevision,
+              senderMembershipId: runtime.membershipId || '',
+              queryId: currentQueryId,
+              query: trimmed,
+              originPeerId: store.get().peerId,
+              originMembershipId: runtime.membershipId || '',
+              ttl: 0
+            })
+          )
+          if (!forwardSent) {
+            runtime.searchStatus = 'partial'
+            runtime.searchMessage = 'Showing partial results: peer supernode link is unavailable.'
+          } else {
+            runtime.searchTimeoutTimer = setTimeout(() => {
+              if (runtime.searchStatus === 'searching' && runtime.searchQueryId === currentQueryId) {
+                runtime.searchStatus = 'partial'
+                runtime.searchMessage = 'Showing partial results: standby supernode did not respond in time.'
+                publishState()
+              }
+            }, searchTimeoutMs)
+          }
         } else {
           runtime.searchStatus = 'complete'
-          clearTimeout(runtime.searchTimeoutTimer)
-          runtime.searchTimeoutTimer = undefined
         }
         publishState()
         return { ok: true }
@@ -1913,10 +1939,11 @@ export async function createPeerEngine(
 
         runtime.searchTimeoutTimer = setTimeout(() => {
           if (runtime.searchStatus === 'searching' && runtime.searchQueryId === currentQueryId) {
-            runtime.searchStatus = 'complete'
+            runtime.searchStatus = 'partial'
+            runtime.searchMessage = 'Showing partial results: standby supernode did not respond in time.'
             publishState()
           }
-        }, 8000)
+        }, searchTimeoutMs)
 
         return { ok: true }
       }

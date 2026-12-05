@@ -94,6 +94,7 @@ export type ClientSignalingMessageV2 =
       groupId: string
       targetPeerId: string
       ownerSecret: string
+      rotateInvite?: boolean
     }
   | {
       v: 2
@@ -542,7 +543,8 @@ export function isClientSignalingMessageV2(val: unknown): val is ClientSignaling
         isUuid(r.targetPeerId) &&
         typeof r.ownerSecret === 'string' &&
         r.ownerSecret.length >= 8 &&
-        r.ownerSecret.length <= 64
+        r.ownerSecret.length <= 64 &&
+        (r.rotateInvite === undefined || typeof r.rotateInvite === 'boolean')
       )
     case 'delete-group':
       return (
@@ -681,7 +683,7 @@ export function isOverlayControlMessageV2(val: unknown): val is OverlayControlMe
       return (
         isUuid(r.queryId) &&
         typeof r.query === 'string' &&
-        r.query.length >= 1 &&
+        r.query.length >= 0 &&
         r.query.length <= MAX_SEARCH_QUERY_LENGTH &&
         (r.ttl === 0 || r.ttl === 1)
       )
@@ -689,7 +691,7 @@ export function isOverlayControlMessageV2(val: unknown): val is OverlayControlMe
       return (
         isUuid(r.queryId) &&
         typeof r.query === 'string' &&
-        r.query.length >= 1 &&
+        r.query.length >= 0 &&
         r.query.length <= MAX_SEARCH_QUERY_LENGTH &&
         isUuid(r.originPeerId) &&
         isUuid(r.originMembershipId) &&

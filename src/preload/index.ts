@@ -49,8 +49,8 @@ const p2pApi: P2pMultipleGroupsP2pApi = {
     return ipcRenderer.invoke(IPC_CHANNELS.P2P_V2_ROTATE_GROUP_INVITE, groupKey)
   },
 
-  removeGroupMember(groupKey: GroupKey, targetPeerId: string): Promise<ActionResult> {
-    return ipcRenderer.invoke(IPC_CHANNELS.P2P_V2_REMOVE_GROUP_MEMBER, groupKey, targetPeerId)
+  removeGroupMember(groupKey: GroupKey, targetPeerId: string, rotateInvite?: boolean): Promise<ActionResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.P2P_V2_REMOVE_GROUP_MEMBER, groupKey, targetPeerId, rotateInvite)
   },
 
   deleteGroup(groupKey: GroupKey): Promise<ActionResult> {

@@ -15,6 +15,12 @@ services:
         sync: false
       - key: P2P_MULTIPLE_GROUPS_PUBLIC_SIGNAL_URL
         sync: false
+      # Persistent PostgreSQL registry (recommended: Neon Free Tier — permanent, auto scale-to-zero)
+      - key: P2P_MULTIPLE_GROUPS_DATABASE_URL
+        sync: false
+      # Optional 32-byte key to encrypt invite tokens at rest in the database
+      - key: P2P_MULTIPLE_GROUPS_DB_ENCRYPTION_KEY
+        sync: false
       # Free STUN + TURN via Metered.ca (https://www.metered.ca/stun-turn — free tier, no credit card)
       - key: P2P_MULTIPLE_GROUPS_STUN_URL
         value: stun:stun.relay.metered.ca:80

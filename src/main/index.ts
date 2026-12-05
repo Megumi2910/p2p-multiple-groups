@@ -1,11 +1,14 @@
-try {
-  process.loadEnvFile?.('.env')
-} catch {}
-
 import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, session, type IpcMainInvokeEvent } from 'electron'
 import { mkdirSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { loadRuntimeEnvFiles } from './env-config.ts'
+
+loadRuntimeEnvFiles({
+  isPackaged: app.isPackaged,
+  execPath: process.execPath,
+  portableExecutableDir: process.env.PORTABLE_EXECUTABLE_DIR
+})
 import { createThemeStore, type ThemeStore } from './theme-store.ts'
 import { installMenu, setMenuWindowActive } from './menu.ts'
 import { prepareProfileDirectoryWithLock, type PrepareProfileResult } from './profile-migration.ts'
@@ -78,10 +81,17 @@ function mapToActionResult(error: unknown): ActionResult {
   return { ok: false, code: 'IO_ERROR', message: 'Operation could not be completed.' }
 }
 
+function normalizeProductionFileUrl(urlStr: string): string {
+  if (process.platform === 'win32') {
+    return urlStr.replace(/^file:\/\/\/([a-z]):\//, (_m, drive: string) => `file:///${drive.toUpperCase()}:/`)
+  }
+  return urlStr
+}
+
 const isDev = !app.isPackaged && Boolean(process.env.ELECTRON_RENDERER_URL)
 const expectedDevOrigin = 'http://127.0.0.1:5173'
 const productionHtmlPath = fileURLToPath(new URL('../renderer/index.html', import.meta.url))
-const productionHtmlUrl = pathToFileURL(productionHtmlPath).href
+const productionHtmlUrl = normalizeProductionFileUrl(pathToFileURL(productionHtmlPath).href)
 
 function validateSender(event: IpcMainInvokeEvent): void {
   if (!mainWindow || mainWindow.isDestroyed()) {
@@ -105,7 +115,7 @@ function validateSender(event: IpcMainInvokeEvent): void {
       throw new Error('Untrusted sender')
     }
   } else {
-    if (frame.url !== productionHtmlUrl) {
+    if (normalizeProductionFileUrl(frame.url) !== productionHtmlUrl) {
       throw new Error('Untrusted sender')
     }
   }
@@ -220,18 +230,25 @@ function registerIpcHandlers(): void {
     }
   })
 
-  ipcMain.handle(IPC_CHANNELS.P2P_V2_REMOVE_GROUP_MEMBER, async (event, groupKey: unknown, targetPeerId: unknown) => {
-    validateSender(event)
-    if (!peerEngine) throw new Error('Peer engine uninitialized')
-    if (typeof groupKey !== 'string' || typeof targetPeerId !== 'string') {
-      return { ok: false, code: 'INVALID_INPUT', message: 'Group key and target peer ID are required' }
+  ipcMain.handle(
+    IPC_CHANNELS.P2P_V2_REMOVE_GROUP_MEMBER,
+    async (event, groupKey: unknown, targetPeerId: unknown, rotateInvite?: unknown) => {
+      validateSender(event)
+      if (!peerEngine) throw new Error('Peer engine uninitialized')
+      if (
+        typeof groupKey !== 'string' ||
+        typeof targetPeerId !== 'string' ||
+        (rotateInvite !== undefined && typeof rotateInvite !== 'boolean')
+      ) {
+        return { ok: false, code: 'INVALID_INPUT', message: 'Group key and target peer ID are required' }
+      }
+      try {
+        return await peerEngine.removeGroupMember(groupKey, targetPeerId, Boolean(rotateInvite))
+      } catch (err) {
+        return mapToActionResult(err)
+      }
     }
-    try {
-      return await peerEngine.removeGroupMember(groupKey, targetPeerId)
-    } catch (err) {
-      return mapToActionResult(err)
-    }
-  })
+  )
 
   ipcMain.handle(IPC_CHANNELS.P2P_V2_DELETE_GROUP, async (event, groupKey: unknown) => {
     validateSender(event)
@@ -496,7 +513,7 @@ async function createWindow(): Promise<BrowserWindow> {
   win.webContents.on('will-navigate', (event, navigationUrl) => {
     const isAllowed = isDev
       ? navigationUrl === `${expectedDevOrigin}/`
-      : navigationUrl === productionHtmlUrl
+      : normalizeProductionFileUrl(navigationUrl) === productionHtmlUrl
     if (!isAllowed) {
       event.preventDefault()
     }

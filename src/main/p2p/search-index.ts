@@ -220,8 +220,10 @@ export class SupernodeIndexManager {
       timestamp: now
     })
 
-    const tokens = normalizeQuery(query)
-    if (tokens.length === 0) {
+    const trimmed = query.trim()
+    const isBrowseAll = trimmed.length === 0 || trimmed === '*'
+    const tokens = isBrowseAll ? [] : normalizeQuery(trimmed)
+    if (!isBrowseAll && tokens.length === 0) {
       return { entries: [], isNewQuery: true }
     }
 
@@ -229,7 +231,7 @@ export class SupernodeIndexManager {
 
     for (const catalogue of this.ownerCatalogues.values()) {
       for (const file of catalogue.entries) {
-        if (matchesQuery(file.name, tokens)) {
+        if (isBrowseAll || matchesQuery(file.name, tokens)) {
           matchedEntries.push({
             ownerPeerId: catalogue.peerId,
             ownerSessionId: catalogue.sessionId,

@@ -201,7 +201,7 @@ describe('P2P Protocol & Shared Contracts', () => {
       true
     )
 
-    // Client V2 remove-member
+    // Client V2 remove-member (with and without rotateInvite)
     assert.equal(
       isClientSignalingMessageV2({
         v: 2,
@@ -211,6 +211,28 @@ describe('P2P Protocol & Shared Contracts', () => {
         ownerSecret: 'owner-secret-1234'
       }),
       true
+    )
+    assert.equal(
+      isClientSignalingMessageV2({
+        v: 2,
+        type: 'remove-member',
+        groupId: 'alpha',
+        targetPeerId: peerId,
+        ownerSecret: 'owner-secret-1234',
+        rotateInvite: true
+      }),
+      true
+    )
+    assert.equal(
+      isClientSignalingMessageV2({
+        v: 2,
+        type: 'remove-member',
+        groupId: 'alpha',
+        targetPeerId: peerId,
+        ownerSecret: 'owner-secret-1234',
+        rotateInvite: 'yes'
+      }),
+      false
     )
 
     // Client V2 delete-group
@@ -294,6 +316,52 @@ describe('P2P Protocol & Shared Contracts', () => {
         senderMembershipId: membershipId
       }),
       true
+    )
+
+    // Overlay search supports empty query (browse-all) and wildcard '*' up to 120 chars
+    assert.equal(
+      isOverlayControlMessageV2({
+        v: 2,
+        type: 'search',
+        groupId: 'grp1',
+        epoch,
+        revision: 1,
+        senderMembershipId: membershipId,
+        queryId: randomUUID(),
+        query: '',
+        ttl: 1
+      }),
+      true
+    )
+    assert.equal(
+      isOverlayControlMessageV2({
+        v: 2,
+        type: 'search-forward',
+        groupId: 'grp1',
+        epoch,
+        revision: 1,
+        senderMembershipId: membershipId,
+        queryId: randomUUID(),
+        query: '*',
+        originPeerId: peerId,
+        originMembershipId: membershipId,
+        ttl: 0
+      }),
+      true
+    )
+    assert.equal(
+      isOverlayControlMessageV2({
+        v: 2,
+        type: 'search',
+        groupId: 'grp1',
+        epoch,
+        revision: 1,
+        senderMembershipId: membershipId,
+        queryId: randomUUID(),
+        query: 'x'.repeat(121),
+        ttl: 1
+      }),
+      false
     )
 
     // Scoped channel labels
